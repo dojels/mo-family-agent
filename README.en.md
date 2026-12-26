@@ -6,13 +6,14 @@
 
 A self-hosted AI assistant for your **home**, driven from WeChat: chat, long-term memory,
 personal ledger, calendar, health tracking, and a shared mistake notebook for your kids.
+It can also wake up on a schedule you set and write confirmed feedback into its own persona page.
 Everything lives in a local SQLite database; the model is only called when you talk to it.
 
 ![ledger](docs/images/ledger.png)
 
 > Status: **0.1.0**, first public release. The UI is Chinese-only for now.
 
-## Three things that make it different
+## What makes it different
 
 **1. WeChat is the primary interface.** Each parent scans their own code and gets an
 independent session and memory. Ask for a reminder, log an expense, or send a photo of a
@@ -42,17 +43,51 @@ separately, and a wrong fact can be corrected, expired or reverted.
 *Memory page with demo data: type, status, sensitivity and whether a fact was injected this turn
 are all on the surface. A sensitive fact enters the prompt only as "address hidden".*
 
+**4. Self-wake: a full turn on your schedule.** Not an alarm. You create the task; the model has no way
+to create one for itself. At the scheduled time she runs a complete assistant turn — retrieving,
+checking the ledger, calendar and todos, making additive writes. If there is nothing to report, she
+stays quiet; failures and interruptions are logged. She cannot delete or move data, or edit her
+persona, during a wake.
+
+![self-wake](docs/images/wake.jpg)
+
+**5. Editable persona, with your confirmation.** Persona is data (`persona_text` / `persona_name`),
+not model weights. In chat she can only propose appending a line; she asks, you confirm, and it takes
+effect on the next turn. Every change leaves an undoable receipt. Priorities and boundaries are fixed
+in code. On request she can inspect her own behavior ledger (`self_inspect`); it never runs automatically.
+
+![persona page](docs/images/persona.jpg)
+
+**6. Economy agent (cloud extension).** A separate economy service adds financial-report Q&A,
+portfolios/watchlists, investment income and macro/stock research behind the same WeChat entry point.
+The public `la` package is the client side; deploy the service separately and set
+`LA_ECON_SERVICE_URL` / `LA_ECON_SERVICE_TOKEN`. It is for information only, not investment advice.
+
 ## What else is inside
 
 Ledger (budgets, bill import, trends) · Calendar (month view, events, reminders, todos,
 iCalendar subscription) · Health (weight/steps/sleep/workouts, Apple Health import, iOS
 Shortcuts push) · Notes · Trace page (replay exactly what the model saw) · Usage report
-(turns, tokens, cache hit rate, tool success rate).
+(turns, tokens, cache hit rate, tool success rate) · Economy (cloud extension; separate service).
 
 ![health](docs/images/health.png)
 
 *Health page with demo data: log weight and workouts by hand, or let iOS Shortcuts push steps,
 sleep and workouts to `/api/health/sync` every day — no watch required, no cloud involved.*
+
+## Performance
+
+Project-local benchmarks, 10 consecutive turns in the same session:
+
+- Prefix-cache hit rate **97.1%** overall; cross-turn hit rate **27.4% → 82.2%**
+- Cost for the 10 turns ≈ **¥0.04366** vs ≈ **¥0.41095** with no cache (about 1/10)
+- Context read path: **0.725s → 0.308s** over 5 offline turns
+- Tool schema: **10,281 → 9,861 tokens**
+- Nearly **2,000 automated tests**; CI matrix Python 3.12 / 3.13 / 3.14 × Ubuntu / Windows
+
+> Real-world results vary with model, network and usage.
+
+![performance](docs/images/perf.jpg)
 
 ## Quick start
 
@@ -92,7 +127,7 @@ See [docs/隐私与数据流向.md](docs/隐私与数据流向.md) (Chinese).
 ## Development
 
 ```bash
-python -m unittest discover -s tests -t .   # ~3 minutes, 1776 tests
+python -m unittest discover -s tests -t .   # ~4.5 minutes, 1965 tests
 ```
 
 CI runs on Python 3.12 / 3.13 / 3.14 × Ubuntu / Windows. See [CONTRIBUTING.md](CONTRIBUTING.md).
