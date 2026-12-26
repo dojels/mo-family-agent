@@ -122,6 +122,7 @@ T1: tuple[Check, ...] = (
     _script("report_page", "使用报表:数字与库里一致"),
     _script("self_view", "自我观察:它看到的账与库对得上"),
     _script("wechat_voice", "微信语音:转写文字进来,不留假承诺"),
+    _script("time_context", "时间上下文:记录 / 渲染 / 时长 / 区间"),
 )
 
 #: T2 —— 真打模型。**花钱**,所以只在候选版本上跑,并且要人看着。
@@ -153,6 +154,7 @@ CHECKS: tuple[Check, ...] = T0 + T1 + T2
 #: **不进闸门**的脚本:分析工具与一次性清理。列出来是为了不再"消失在目录里",
 #: 但把它们塞进闸门只会让闸门变慢、变脆。
 TOOLS: tuple[tuple[str, str], ...] = (
+    ("scripts/check_quality.py", "本地/CI 质量入口:编译检查 + 架构基线 + 全量测试"),
     ("scripts/analyze_context_cost.py", "上下文成本:缓存命中 / 每一轮由什么组成"),
     ("scripts/analyze_conversation_budget.py", "对话窗口预算:对话段到底买住了多少"),
     ("scripts/fix_legacy_facts.py", "一次性:清理准入闸上线前混进来的事实"),

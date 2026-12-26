@@ -570,6 +570,23 @@
   //    ⚠️ 不在这里写死人名:改名之后聊天页要跟着变,而脚本是全站共用的一个文件。
   var ASSISTANT = document.body.getAttribute('data-assistant') || '助手';
 
+  // ⭐ D196:气泡时间。用户那条用浏览器时刻(消息就是在本机发出的);助手那条
+  //    优先用服务端 done 帧的 at —— 不拿客户端时钟冒充服务端时间。
+  function _pad2(n) { return n < 10 ? '0' + n : String(n); }
+  function stampTime(body, at) {
+    var msg = body && body.closest ? body.closest('.msg') : null;
+    if (!msg) return;
+    var el = msg.querySelector('.msg-time');
+    if (!el) return;
+    var d = at ? new Date(at) : new Date();
+    if (isNaN(d.getTime())) d = new Date();
+    el.hidden = false;
+    el.dateTime = d.toISOString();
+    el.title = d.toISOString();
+    el.textContent = d.getFullYear() + '-' + _pad2(d.getMonth() + 1) + '-' + _pad2(d.getDate())
+      + ' ' + _pad2(d.getHours()) + ':' + _pad2(d.getMinutes());
+  }
+
   function bubble(who, classes) {
     var node = document.getElementById('bubble').content.cloneNode(true);
     var msg = node.querySelector('.msg');
@@ -580,7 +597,10 @@
     var welcome = document.getElementById('welcome');
     if (welcome) welcome.hidden = true;   // 说话之后就收起欢迎态(空间让给对话)
     var root = log.lastElementChild;
-    return root.querySelector('.body');
+    var body = root.querySelector('.body');
+    // 用户消息发出时就有时间;助手要等服务端 done(见下面)。
+    if (who === '我') stampTime(body, null);
+    return body;
   }
 
   // 滚动容器是 #chat-body(手机上它吃掉整个视口),不是内联的 #log。
@@ -763,6 +783,8 @@
           body.appendChild(err);
           view.finish('failed');
         } else if (name === 'done') {
+          // ⭐ D196:服务端时刻优先;没给就退回浏览器时刻(至少不比没有差)。
+          stampTime(answer, data && data.at);
           if (data && Array.isArray(data.steps) && data.steps.length) {
             view.sync(data.steps, data.steps_meta);
           }
@@ -947,6 +969,46 @@
       });
     }
   );
+
+  // 经济服务异步结果:主模型只回“已受理”,最终答案由经济服务直发。
+  // 页面开着就轮询;服务端把它落到本会话历史后,这里补一个助手气泡。
+  var econCursor = parseInt(log.getAttribute('data-last-seq') || '0', 10) || 0;
+  var econPolling = false;
+  function pollEconUpdates() {
+    if (econPolling || document.hidden) return;
+    econPolling = true;
+    fetch('/chat/econ-updates?after=' + encodeURIComponent(String(econCursor)), {
+      headers: { 'Accept': 'application/json' },
+      cache: 'no-store'
+    }).then(function (response) {
+      if (!response.ok) return null;
+      return response.json();
+    }).then(function (data) {
+      if (!data) return;
+      (data.updates || []).forEach(function (item) {
+        if (!item) return;
+        var seq = Number(item.seq) || 0;
+        if (seq <= econCursor) return;
+        econCursor = seq;
+        var body = bubble(ASSISTANT);
+        body.innerHTML = item.html || esc(item.text || '');
+        stampTime(body, item.at || '');
+        var msg = body.closest('.msg');
+        if (msg) msg.setAttribute('data-seq', String(seq));
+        scrollDown();
+      });
+      if (Number(data.last_seq) > econCursor) econCursor = Number(data.last_seq);
+    }).catch(function () {
+      // 轮询是 best-effort;断网时页面仍可正常用,下次再试。
+    }).then(function () {
+      econPolling = false;
+    });
+  }
+  setInterval(pollEconUpdates, 5000);
+  setTimeout(pollEconUpdates, 1200);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) pollEconUpdates();
+  });
 
   // 首屏:直接贴底(不等 load,长历史本来就该停在最新一条)
   scrollDown(true);

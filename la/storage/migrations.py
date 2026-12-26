@@ -18,11 +18,9 @@ import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timezone
-
-# ⚠️ 建表/加列/改库模式都是**一次性**的事,但 Web 层是"每请求一个连接" ——
-#    两个请求同时打到一个还没迁移过的库上,会同时看到"缺 v9",
-#    然后一起 INSERT 版本号,其中一个撞 UNIQUE 约束直接 500(实测踩过)。
-#    单进程应用里,这把锁就够了;多进程部署要换成库级的排他锁(本项目明确单机单进程)。
+from .migration_econ_34 import MIGRATION_34_ASSISTANT_ECON_RESULTS
+from .migration_reminder_target import MIGRATION_12_MEMORY_REMINDER_TARGET
+# ⚠️ 迁移建表/改模式用进程内锁；多进程部署需另行加锁。
 MIGRATION_LOCK = threading.RLock()
 
 VERSION_TABLE_DDL = """
@@ -1646,6 +1644,7 @@ MIGRATIONS_ASSISTANT: tuple[tuple[int, str, tuple[str | Callable[[sqlite3.Connec
     (31, "m29_height_metric", MIGRATION_31_ASSISTANT_HEIGHT_METRIC),
     (32, "m30_workout_reps", MIGRATION_32_ASSISTANT_WORKOUT_REPS),
     (33, "m31_bodyweight_activities", MIGRATION_33_ASSISTANT_BODYWEIGHT_ACTIVITIES),
+    (34, "m32_econ_async_results", MIGRATION_34_ASSISTANT_ECON_RESULTS),
 )
 
 # --- M7:事项层(待办/目标/提醒)的写入回执 --------------------------------
@@ -1905,8 +1904,8 @@ MIGRATIONS_MEMORY: tuple[
     (9, "m18_fact_supersedes", MIGRATION_9_MEMORY_FACT_SUPERSEDES),
     (10, "m25_summary_tags", MIGRATION_10_MEMORY_SUMMARY_TAGS),
     (11, "m26_wake", MIGRATION_11_MEMORY_WAKE),
+    (12, "m34_reminder_owner", MIGRATION_12_MEMORY_REMINDER_TARGET),
 )
-
 
 def add_column_if_missing(
     conn: sqlite3.Connection, table: str, column: str, ddl: str

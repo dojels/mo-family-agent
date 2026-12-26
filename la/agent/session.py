@@ -34,21 +34,26 @@ from .. import config
 from ..config import Settings
 from ..family import identity
 from ..domain.receipts import (
-    Receipt,
     ReceiptLog,
     ReceiptReverter,
     build_fallback_reverter as _fallback_reverter,
 )
 from ..domain.reverters import build_reverter
 from ..llm.client import ChatResult, LLMClient, Usage
+from ..llm.usage_ledger import (
+    SOURCE_CHAT,
+    SOURCE_FALLBACK,
+    SOURCE_REPAIR,
+    record_usage,
+)
 from ..memory.adjudicator import Verdict, adjudicate, render_evidence_block
+from .tool_result import inline_tool_result
 from ..memory.consolidate import consolidate
 from ..memory.fact_gate import SOURCE_MODEL, SOURCE_RULE, FactGate, FactProposal
 from ..memory.decay import (
     BASE_STRENGTH_ON_ARCHAEOLOGY,
     VISITS_PASSIVE,
     VISITS_USER_INITIATED,
-    classify_bucket,
 )
 from ..tools.subagent import STATUS_AMBIGUOUS
 from ..memory.notes import detect_notes
@@ -63,34 +68,35 @@ from ..memory.scratchpad import (
     Scratchpad,
 )
 from ..memory.store import MemoryStore
-from ..memory.topics import normalize_tag, tags_from_events
+from ..memory.topics import normalize_tag
 from ..memory.summarize import build_summarizer
 from ..memory.turn_lock import turn_lock
 from ..memory.timerange import TimeRange, parse_range
 from ..llm.tools import build_tool_catalog
-from ..base.tools import build_base_tools, build_web_tools
-from ..base.web import build_web_backend
-from ..ops import settings_store
-from ..domain.receipts import DOMAIN_ARTIFACT
 from ..skills import SkillLibrary
 from ..storage import db
 from ..tasks.dispatcher import KIND_BRIEFING, KIND_STUDY, Dispatcher, Dispatch
 from ..tasks.goals import GoalStore
+from ..tasks.intervals import IntervalStore
 from ..tasks.schedules import ScheduleStore
 from ..tasks.todos import TodoStore
-from ..tools.archive_tools import build_archive_tools
 from ..tools.registry import (
-    RISK_CONFIRM,
-    RISK_LOW,
     USER_WAIT_TOOLS,
     ToolRegistry,
     ToolResult,
     ToolSpec,
 )
 from ..tools.subagent import SubAgentReport, SubAgentRunner, SubAgentTask, build_runner
-from ..tools.task_tools import build_task_tools
-from .context_trace import read_records, record_context, trace_path_for
+from .context_trace import record_context, trace_path_for
+from .tool_catalog import build_session_registry
 from .feedback import ASK_RESULT_HINT, AskHandler, Answer, Option, Question
+from .history import (
+    CONVERSATION_EVENT_TYPES,
+    read_conversation_history,
+    record_from_event,
+)
+from .message import TurnMessage
+from .render import render_for_model
 from .persona import (
     PersonaAppend,
     PersonaError,
@@ -106,14 +112,12 @@ from ..base.phases import (
     PHASE_QA,
     CircuitBreaker,
 )
-from .prompts import IDENTITY, build_runtime_context
-
-CONVERSATION_EVENT_TYPES = ("user/message", "assistant/message")
+from .compaction import CompactionService
+from .prompts import IDENTITY, TIME_CONTRACT, build_runtime_context
 
 # "等用户"的工具(ask_user / category_create)的耗时**不计入**一轮的墙钟上限(D105):
 # 那不是模型在做功,是用户在思考。名单的唯一口径在 tools/registry.py —— 那边还要用它
 # 豁免"自动重试"(超时的含义是"用户没回答",重试=把同一个问题再弹一次)。
-COMPACTION_EVENT_TYPES = ("user/message", "assistant/message", "memory/note")
 #: 单次唤醒最多写几条。超过就由参数守卫拒掉,把剩下的写进报告。
 WAKE_MAX_WRITES = 20
 #: 唤醒指令的**代码侧**前缀:无人值守的规则不能由用户/模型改写。
@@ -127,7 +131,6 @@ WAKE_INSTRUCTION_HEADER = (
     "5. 数字必须来自工具结果,不要编;报告要能在微信一屏看完。\n\n"
     "本次任务:\n"
 )
-RECENT_EVENTS_KEPT = 6
 #: 记忆检索(query_summary_pool)的单次输出上限。_converse 对工具结果 >4,000 字符
 #: 会转成截断预览;这里留出余量,保证返回的是**合法 JSON**而不是被剪断的字符串。
 MAX_QUERY_TEXT_CHARS = 300
@@ -272,6 +275,13 @@ class MemorySession:
         #: 领域 owner 过滤用的成员。CLI/后台的会话 id 不是 member:<id>,这里为 None = 管理员视角。
         self.member_id = identity.member_id_from_session(self.session_id)
         self.store = store if store is not None else MemoryStore(db.connect_memory())
+        #: D195:挂给客户端 —— 看图 / 摘要 / 子代理 / 事实裁决这些**模型调用**同样花钱,
+        #: 以前一条账都不落(报表因此比真实账单低一截)。记账口径只有一份:
+        #: llm/usage_ledger.py;主循环与补一轮仍写它们自己的那两笔(带 step),不会重复。
+        if hasattr(self.client, "usage_sink"):
+            self.client.usage_sink = lambda usage, meta: record_usage(
+                self.store, self.session_id, usage, meta,
+            )
         self.projector = projector or Projector(settings)
         self.summarizer = build_summarizer(client, settings)
         # 事实准入闸(2026-10-13):规则/模型只**提议**,由它裁决后才写 facts。
@@ -336,6 +346,8 @@ class MemorySession:
             self.store.conn, emit=self._emit_task_event,
             receipts=self.memory_receipts, member_id=self.member_id,
         )
+        #: 进行中的区间(状态,不是对话内容)—— 运行时据此渲染"进行中"。
+        self.intervals = IntervalStore(self.store, session_id=self.session_id)
         self.library = SkillLibrary()
         self.dispatcher = Dispatcher(
             self.store.conn,
@@ -437,19 +449,21 @@ class MemorySession:
         #: 失败/被中止时靠它补齐收尾事件,否则历史里会留下一条永远没有回复的提问。
         self._turn_open = False
         self.total_usage = Usage()
-        self.last_active: str | None = None
+        #: 这一轮开始前最近一条 user/message 的时间(ISO)。运行时用来算"距上一条";
+        #: 从事件库取,不靠进程内状态 —— 网页每次请求都新建 session(见 D196)。
+        self._prev_user_at: str | None = None
         self.last_retrieval: RetrievalResult | None = None
         self.last_projection: Projection | None = None
         #: 最近一次 compact_once 的账(手动入口要如实告诉用户"压了没有、前后多少");
         #: 自动压缩也写,排障时能看出"这次是谁触发的"(via=auto/manual/cli)。
         self.last_compaction: dict[str, Any] | None = None
+        self._compaction = CompactionService(self)
         #: 这一轮装配用的**料**(系统提示由哪几段拼成、裁剪前各段多大)——
         #: 只给轨迹页(D118)用,不参与任何执行判断。
         self.last_context_detail: dict[str, Any] | None = None
         self.last_outcome: PhaseOutcome | None = None
         self._last_qa: RetrievalResult | None = None
         self._on_event = on_event
-
     # -- 事项层事件 -------------------------------------------------------
     def _emit_task_event(self, event_type: str, data: dict[str, Any]) -> None:
         """目标/待办/提醒的每次变更都写一条事件 —— 所以三者都是可重放的。"""
@@ -470,405 +484,8 @@ class MemorySession:
 
     # -- 工具注册 ---------------------------------------------------------
     def _build_registry(self) -> ToolRegistry:
-        from ..tools.insight_tools import build_insight_tools
-
-        # ⭐ D148:联网后端在**注册时**装配一次(只读配置,不碰网络)。
-        #    没有 key 时 search 为 None、fetch 回落本机 —— 工具照样注册,
-        #    调用时如实说明(工具清单随运行环境变会击穿前缀缓存,见 llm/tools.py)。
-        _web = build_web_backend(self.settings)
-
-        def _tool_names() -> tuple[str, ...]:
-            """**模型可选**的工具名(延迟求值:建 registry 时它还没赋值)。
-
-            ⚠️ 与使用报表同一口径:去掉框架自己发起的那几个(INTERNAL_TOOLS)。
-               否则"从未调用"会把 spawn_sub_agents 这类**一直由系统调用**的工具
-               也列进去,让模型以为自己有工具闲置着。
-            """
-            current = getattr(self, "registry", None)
-            if current is None:
-                return ()
-            return tuple(name for name in current.names() if name not in INTERNAL_TOOLS)
-
-        def _trace_records() -> list[dict[str, Any]]:
-            """最近几轮轨迹(由"这一份记忆住在哪"决定路径,不读全局 data/)。"""
-            archive = getattr(self.store, "archive_dir", None)
-            root = Path(archive).parent if archive else None
-            try:
-                return read_records(limit=40, path=trace_path_for(root))
-            except Exception:  # noqa: BLE001 - 轨迹读不到就不算"丢消息",不编数字
-                return []
-
-        # 护栏 G18:只读开关在这里生效 —— 工具层拒绝,而不是提示词里请求它别写。
-        registry = ToolRegistry(
-            audit_sink=self._audit, risk_approver=self._approve,
-            read_only=self.settings.read_only,
-            direct_write=self.direct_write,
-            on_event=self._on_tool_event,
-            guard=self._wake_guard if self.wake_mode else None,
-        )
-        registry.register_all(
-            build_archive_tools(self.store, session_id=self.session_id)
-        )
-        # ⭐ M12 基础能力层:读 / 看 / 找 / 写。
-        #    ⚠️ 视觉模型与素材层都可能是 None(离线模式、没有领域库),
-        #       这时工具照样注册、调用时**如实报错**,而不是悄悄少几个工具 ——
-        #       工具清单随会话变会击穿 KV 前缀缓存(见 llm/tools.py 的告诫)。
-        registry.register_all(
-            build_base_tools(
-                materials=self.materials,
-                artifacts=self.study.artifacts if self.study is not None else None,
-                media=self.study.media if self.study is not None else None,
-                receipts=self.receipts,
-                receipt_domain=DOMAIN_ARTIFACT,
-                vision_factory=(None if self.settings.provider == "fake" else (lambda: self.client)),
-                vision_model=self.settings.model,
-                session_id=self.session_id,
-            )
-        )
-        # ⭐ M12 联网:默认关(LA_WEB_ENABLED=0)。工具**照样注册**,调用时如实说明 ——
-        #    工具清单随配置变会击穿 KV 前缀缓存,也会让模型"以为不能联网"。
-        registry.register_all(
-            build_web_tools(
-                # ⭐ 传**函数**而不是布尔:聊天页的「联网」按钮点了就生效,
-                #    常驻的微信桥接会话不用重启(库里没记录时才回落到 .env 的默认值)。
-                enabled=lambda: settings_store.web_enabled(
-                    self.assistant_conn, default=self.settings.web_enabled,
-                ),
-                # ⭐ D148:后端换成 DeepSeek 官方 Search / Fetch(同一个 key)。
-                provider=_web.search,
-                fetcher=_web.fetch,
-                provider_name=_web.search_name,
-                fetch_name=_web.fetch_name,
-                on_usage=self._record_web_usage,
-                session_id=self.session_id,
-            )
-        )
-        registry.register(
-            ToolSpec(
-                # ⚠️ required= 与 params= 各写一份就是"声明了两遍,只生效一遍"的经典坑:
-                #    这个工具曾经只写了 required,模型看到的是没有任何属性的对象(见 D90)。
-                #    新增工具时两者必须一起写 —— tests/test_m13_tool_schema.py 会拦。
-                name="query_summary_pool",
-                description=(
-                    "检索长期记忆摘要池;回答关于过去的问题时先用它(快路径)。"
-                    "⭐ query **原样用用户那句话里的关键词**,别改写成书面语 —— "
-                    "中文检索按停用词切词,改写了反而匹配不上。"
-                    "未命中就如实说「记忆里没有」,不要用听起来合理的猜测填空;"
-                    "它没命中时再走 query_archive_search / query_timestamp_range(慢路径)。"
-                ),
-                phase=PHASE_QA,
-                risk=RISK_LOW,
-                timeout_ms=3000,
-                handler=self._handle_summary_pool,
-                output_budget_tokens=1500,
-                required=("query",),
-                params={
-                    # 设计深化 §3.1 的参数表:query / tags / since / limit(1..20,默认 10)
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "要检索的关键词(用户原话里的词就行,例如 装修预算)",
-                        },
-                        "tags": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": (
-                                "可选:只看带这些标签的摘要。标签由桶里出现过的工具/领域事件"
-                                "自动打,取值:ledger(账目)/calendar(日程)/health(健康)/"
-                                "study(错题)/task(待办·目标·提醒)/memory(明确记住的事)。"
-                                "也接受中文(如 健康/账目/错题)。"
-                            ),
-                        },
-                        "since": {
-                            "type": "string",
-                            "description": "可选:只看这个时刻之后的摘要(ISO8601,例如 2026-10-01T00:00:00+08:00)",
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 20,
-                            "description": "最多带回几条,默认 10",
-                        },
-                    },
-                    "required": ["query"],
-                    "additionalProperties": False,
-                },
-            )
-        )
-        # ⭐ 统一反馈机制(M9):模型自己也能问用户一句,答案是**工具结果**,
-        #    它接着往下做 —— 不需要用户重新说一遍。
-        #    超时上限有两条:这里的 timeout_ms(硬上限)与 broker 的等待上限。
-        registry.register(
-            ToolSpec(
-                name="ask_user",
-                description=(
-                    "问用户一个只有他能拍板的问题,拿到回答再继续。"
-                    "⭐ 只在**真的需要他拍板**时用:新分类该叫什么、两笔账哪笔对、"
-                    "这一笔算收入还是支出、两个日程冲突了保哪个。"
-                    "能在账本/日历/健康页里查到的事实**不要问** —— 先查。"
-                    "options 给 2~5 个「点一下就完事」的说法,用户也可以自己打字。"
-                    "一次只问一个问题,问完等回答;"
-                    "拿到 status=answered 就按 selected/text 执行;"
-                    "status=timeout/cancelled/unavailable 表示**他没回答,不是同意**。"
-                ),
-                phase=PHASE_ANSWER,
-                risk=RISK_LOW,
-                timeout_ms=600000,
-                handler=self._handle_ask,
-                output_budget_tokens=400,
-                writes=False,
-                required=("prompt",),
-                params={
-                    "type": "object",
-                    "properties": {
-                        "prompt": {
-                            "type": "string",
-                            "description": "要问用户的那句话,直接问,别绕。例:这笔修车费想放哪个分类?",
-                        },
-                        "options": {
-                            "type": "array",
-                            "maxItems": 6,
-                            "description": "给用户点的选项。每个选项是一句能直接执行的话。",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "label": {"type": "string", "description": "按钮上的字,≤16 字"},
-                                    "description": {
-                                        "type": "string",
-                                        "description": "这个选项意味着什么,一句话",
-                                    },
-                                    "value": {
-                                        "type": "string",
-                                        "description": "选中后回给你的值;不填就等于 label",
-                                    },
-                                },
-                                "required": ["label"],
-                                "additionalProperties": False,
-                            },
-                        },
-                        "allow_text": {
-                            "type": "boolean",
-                            "description": "是否允许用户自己写一段回答,默认 true",
-                        },
-                        "multi": {"type": "boolean", "description": "是否允许多选,默认 false"},
-                        "domain": {
-                            "type": "string",
-                            "description": "这次提问属于哪个域:ledger/calendar/health/study/task/memory/system",
-                        },
-                        "context": {
-                            "type": "object",
-                            "description": "给用户看的上下文(金额、时间、候选分类等),前端原样显示",
-                        },
-                    },
-                    "required": ["prompt"],
-                    "additionalProperties": False,
-                },
-            )
-        )
-        # ⭐ 2026-11-21:用户主动要求压缩上下文。
-        #    确认必须由**工具自己**发起(与 memory_note 同一条口径):
-        #    模型只负责听懂"压缩上下文",不能替用户确认;没回答/答得含糊一律不压。
-        registry.register(
-            ToolSpec(
-                name="compact_context",
-                description=(
-                    "用户明确要求压缩上下文 / 压缩记忆 / 整理聊天记录时调用。"
-                    "调用后会先问用户一句确认;他确认后才把最旧的一段历史压成摘要"
-                    "(保留最近约 20%),原始事件仍在归档里,摘要以后靠检索使用。"
-                    "⭐ 不要自己先问一遍,也不要只解释「不能压缩」;"
-                    "工具结果说没压成,就不要声称已压缩。"
-                ),
-                phase=PHASE_ANSWER,
-                risk=RISK_LOW,
-                timeout_ms=600000,
-                handler=self._handle_compact_context,
-                output_budget_tokens=600,
-                # 压缩会新增摘要并改写投影 —— 与写操作同一条只读闸。
-                writes=True,
-                params={
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": False,
-                },
-            )
-        )
-        registry.register(
-            ToolSpec(
-                # ⚠️ 同 query_summary_pool:required 与 params 必须成对出现(D90)。
-                name="spawn_sub_agents",
-                description=(
-                    "派并行子代理分头挖掘档案的多个时间窗;上下文隔离,返回结构化报告。"
-                    "⭐ 只在**一个时间窗翻不完**时用它(总步数上限只有 6 步);"
-                    "每个任务给一个明确的问题 + 一个不重叠的时间窗,最多 4 个。"
-                    "时间窗给具体时刻(ISO8601),不要写「上个月」这种相对说法。"
-                ),
-                phase=PHASE_ARCH,
-                risk=RISK_CONFIRM,
-                timeout_ms=150000,
-                handler=self._handle_spawn,
-                output_budget_tokens=2500,
-                required=("tasks",),
-                params={
-                    "type": "object",
-                    "properties": {
-                        "tasks": {
-                            "type": "array",
-                            "maxItems": 4,
-                            "description": "分派给子代理的时间窗任务;每个代理只看自己那一段,最多 4 个",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "query": {
-                                        "type": "string",
-                                        "description": "要在这个时间窗里找什么(一句话,含关键词)",
-                                    },
-                                    "start": {
-                                        "type": "string",
-                                        "description": "时间窗开始,ISO8601 带时区,例如 2026-09-01T00:00:00+08:00",
-                                    },
-                                    "end": {
-                                        "type": "string",
-                                        "description": "时间窗结束,ISO8601 带时区(不含)",
-                                    },
-                                    "label": {
-                                        "type": "string",
-                                        "description": "这一段叫什么(给用户看的短标签,如 九月的装修讨论)",
-                                    },
-                                },
-                                "required": ["query", "start", "end"],
-                                "additionalProperties": False,
-                            },
-                        },
-                        "max_agents": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 4,
-                            "description": "最多派几个(默认 2,上限 4);任务数与它取小",
-                        },
-                        "max_tokens_per_agent": {
-                            "type": "integer",
-                            "minimum": 100,
-                            "maximum": 2000,
-                            "description": "每个代理返回片段的 token 上限(默认 500);代码会强制截断",
-                        },
-                    },
-                    "required": ["tasks"],
-                    "additionalProperties": False,
-                },
-            )
-        )
-        if self.ledger is not None:
-            from ..domain.tools import (
-                build_calendar_tools,
-                build_health_tools,
-                build_ledger_tools,
-                build_study_tools,
-            )
-
-            registry.register_all(
-                build_ledger_tools(
-                    self.ledger, session_id=self.session_id, direct_write=self.direct_write,
-                    # 领域层也能提问(新建分类要用户点头)—— 用同一套机制。
-                    ask=self.ask,
-                )
-            )
-            if self.calendar is not None:
-                registry.register_all(
-                    build_calendar_tools(self.calendar, session_id=self.session_id)
-                )
-            if self.study is not None:
-                registry.register_all(
-                    build_study_tools(self.study, session_id=self.session_id)
-                )
-            if self.health is not None:
-                registry.register_all(
-                    build_health_tools(self.health, session_id=self.session_id)
-                )
-        if self.notes is not None:
-            # ⚠️ 笔记工具**不在**上面那个 if self.ledger 里:笔记不依赖账本库,
-            #    只依赖 assistant.db。装配条件写错会让"只有记忆的会话"里没有笔记。
-            from ..domain.tools import build_note_tools
-
-            registry.register_all(
-                build_note_tools(self.notes, session_id=self.session_id)
-            )
-        registry.register_all(
-            build_task_tools(
-                todos=self.todos,
-                goals=self.goals,
-                schedules=self.schedules,
-                library=self.library,
-                # ⭐ 2026-10-22:模型主动记事实前先问用户(微信/网页同一套提问通道)。
-                #    没确认就不写;用户说"不记"也不写。
-                add_fact=self._confirm_and_add_fact,
-                memory_note_marker=self._mark_note,
-                # 记忆的"改口/遗忘"要能直接翻库:memory_correct / memory_recall。
-                memory=self.store,
-                # ⭐ 2026-10-25:待放行的候选要能在**对话里**放行(微信端唯一入口)。
-                fact_gate=self.fact_gate,
-                # ⭐ 2026-10-25:"关于她自己"的话归人格页,不进事实层。
-                persona=self.persona,
-                append_persona=self._confirm_and_append_persona,
-                session_id=self.session_id,
-            )
-        )
-        # ⭐ D138:自我观察(行为视角)。只在**主人明确要求审视自己**时调,不自动触发。
-        #    ⚠️ 三个依赖都**延迟求值** —— 建 registry 的时候 self.registry 还不存在,
-        #       而轨迹目录要跟着"这一份记忆住在哪"(与 _record_trace 同一条口径)。
-        registry.register_all(
-            build_insight_tools(
-                self.store,
-                assistant_conn=self.assistant_conn,
-                catalog=_tool_names,
-                trace_loader=_trace_records,
-            )
-        )
-        # 定时唤醒专用:报告工具。**只在唤醒会话注册** —— 普通聊天里它不存在,
-        # 模型也就不会误调。工具清单随会话变会击穿一次前缀缓存,但只发生在唤醒
-        # 那一轮(罕见),比"普通聊天里多一个永远不用的工具"更划算。
-        if self.wake_mode:
-            registry.register(
-                ToolSpec(
-                    name="wake_report",
-                    description=(
-                        "只在**定时唤醒**里用:把这次要告诉用户的结果写下来。"
-                        "⭐ 没有要用户处理的事、也没写数据时,**不要调用** —— 直接结束,"
-                        "系统会记成一次静默成功。只有发现异常、或本次写了数据时才调用。"
-                        "报告会由系统发到用户微信;你**不要**说自己已经发送/提醒过了。"
-                    ),
-                    phase=PHASE_ANSWER,
-                    risk=RISK_LOW,
-                    timeout_ms=1000,
-                    handler=self._handle_wake_report,
-                    output_budget_tokens=300,
-                    required=("text",),
-                    category="task",
-                    writes=False,
-                    params={
-                        "type": "object",
-                        "properties": {
-                            "text": {
-                                "type": "string",
-                                "description": "给用户看的报告正文:结论先行,短句,不要 Markdown 表格",
-                            },
-                            "level": {
-                                "type": "string",
-                                "enum": ["info", "warn"],
-                                "description": "info=只是告知;warn=需要用户处理",
-                            },
-                            "findings": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "description": "一条一条的发现(可选);没有就留空",
-                            },
-                        },
-                        "required": ["text"],
-                        "additionalProperties": False,
-                    },
-                )
-            )
-        return registry
+        # 工具目录的 schema/装配搬到了 agent/tool_catalog.py；会话只提供宿主状态。
+        return build_session_registry(self)
 
     # -- 定时唤醒 ---------------------------------------------------------
     def _wake_guard(self, spec: ToolSpec, params: dict[str, Any]) -> str | None:
@@ -912,8 +529,12 @@ class MemorySession:
         }
 
     def tool_catalog(self) -> list[dict[str, Any]]:
-        """给模型看的工具清单。顺序稳定 → KV 前缀缓存才可能命中。"""
-        return build_tool_catalog(self.registry.specs())
+        """给模型看的工具清单。稳定顺序是前缀缓存前提;本会话只装配一次(见 D201)。"""
+        catalog = getattr(self, "_tool_catalog_cache", None)
+        if catalog is None:
+            catalog = build_tool_catalog(self.registry.specs())
+            self._tool_catalog_cache = catalog
+        return catalog
 
     # -- 统一反馈机制 -----------------------------------------------------
     async def ask(self, question: Question) -> Answer:
@@ -1143,6 +764,8 @@ class MemorySession:
                     {
                         "step": step,
                         "tools_sent": not exhausted,
+                        # D195:来源标签 —— 报表靠它把"主对话"和"看图/摘要"分开。
+                        "source": SOURCE_CHAT,
                         "prompt_tokens": int(result.usage.prompt_tokens or 0),
                         "completion_tokens": int(result.usage.completion_tokens or 0),
                         "total_tokens": int(result.usage.total_tokens or 0),
@@ -1229,24 +852,19 @@ class MemorySession:
                     if tool_result.ok
                     else {"error": tool_result.error_code, "message": tool_result.message}
                 )
-                # ⚠️ 截断必须保持**合法 JSON**(2026-10-18 审计):旧实现直接
-                #    `json.dumps(...)[:4000]`,模型收到的是一段断掉的 JSON,
-                #    既解析不了也看不出哪里被剪。现在超长就换成一个带 preview 的对象。
-                encoded = json.dumps(payload, ensure_ascii=False, default=str)
-                if len(encoded) > 4000:
-                    encoded = json.dumps(
-                        {"truncated": True,
-                         "note": "工具结果超过 4000 字符,下面是截断预览",
-                         "preview": encoded[:3600]},
-                        ensure_ascii=False,
-                    )
+                # ⭐ D193:超预算不再"剪成前 3600 字"(那样页脚与"原文共 N 字"全丢,全文也
+                #    没有地方可取回)。现在头尾各留一段 + 全文落盘 + 给路径与续读方法,
+                #    见 agent/tool_result.py。
+                encoded = inline_tool_result(call.name, payload, session_id=self.session_id)
                 working.append(
                     {"role": "tool", "tool_call_id": call.id, "content": encoded}
                 )
 
         # 轮数用尽(连成文那一轮都没轮到):收回工具,强制它给出现在能给的答复。
         # ⚠️ 别删这条兜底:上面每轮都可能带工具,轮数用光时最后一轮可能正好是个工具轮。
-        return await self.client.chat(working, tools=None)
+        return await self.client.chat(
+            working, tools=None, usage_source=SOURCE_FALLBACK, usage_meta={"tools_sent": False},
+        )
 
     def relay_outbox(self, limit: int = 50):
         """把领域写入产生的事件搬进归档(领域 -> 记忆 的唯一合法方向)。"""
@@ -1973,46 +1591,31 @@ class MemorySession:
         return "\n".join(lines)
 
     # -- 投影 -------------------------------------------------------------
-    def conversation_history(self, *, include_wake: bool = True) -> list[dict[str, str]]:
-        """对话历史。
+    def _record_from_event(self, event: Any) -> TurnMessage | None:
+        """事件 -> 对话记录(转换规则在 agent/history.py,与本类共用)。"""
+        return record_from_event(event)
 
-        `include_wake=False` 给**网页聊天渲染**用:唤醒那一轮(带 via=wake)不进
-        普通聊天的时间线,但模型自己读历史时仍然看得见 —— 否则用户在微信回一句
-        "那笔 32 是什么",它接不住。
+    def conversation_history(self, *, include_wake: bool = True) -> list[TurnMessage]:
+        """对话历史:带时间 / 序号 / 来源的记录。
+
+        include_wake=False 给网页聊天时间线用;模型自己读历史时仍看得见唤醒轮。
+        历史读取从 `store` 直接开始,不再依赖完整的 MemorySession。
         """
-        ranges = self.store.compacted_ranges(self.session_id)
+        return read_conversation_history(
+            self.store, self.session_id, include_wake=include_wake
+        )
 
-        def compacted(seq: int) -> bool:
-            return any(start <= seq <= end for start, end in ranges)
+    def _rendered_history(self, *, include_wake: bool = True) -> list[dict[str, Any]]:
+        """模型真正看到的 messages。计费 / 压缩 / 轨迹都以它为准,不再各算一套。"""
+        return render_for_model(
+            self.conversation_history(include_wake=include_wake),
+            with_time=config.HISTORY_TIME_ENABLED,
+        )
 
-        history: list[dict[str, str]] = []
-        for event in self.store.events(self.session_id):
-            if compacted(event.seq):
-                continue
-            if not include_wake and (event.data or {}).get("via") == "wake":
-                continue
-            if event.type == "user/message":
-                history.append({"role": "user", "content": str(event.data.get("text") or "")})
-            elif event.type == "assistant/message":
-                message: dict[str, str] = {
-                    "role": "assistant",
-                    "content": str(event.data.get("text") or ""),
-                }
-                # ⚠️ 默认**不回传**跨轮思维链(config.REPLAY_HISTORY_REASONING):
-                #    * API 只要求"轮内结果还没被消费的那条"带 reasoning_content **字段**,
-                #      内容可以是空;跨轮历史(请求以 user 结尾)连字段都不校验
-                #      —— 见 scripts/verify_reasoning_replay.py(真实模型 5 项);
-                #    * 而真实库实测思维链 69500 字符 vs 正文 30000 字符 = 232%,
-                #      带回去等于把历史窗口的三分之二花在"它当时怎么想的"上;
-                #    * 同一条口径见云朵 app/agent/loop.py:452("它只活在本轮 transcript 里,
-                #      不落库、不进跨轮历史")。DSH 相反:全文回传(靠 1M 窗口扛)。
-                #    轮内那几轮的思维链照旧带(result.assistant_message(include_reasoning=True))。
-                if config.REPLAY_HISTORY_REASONING:
-                    reasoning = event.data.get("reasoning")
-                    if reasoning:
-                        message["reasoning_content"] = str(reasoning)
-                history.append(message)
-        return history
+    def _history_tokens(self, *, include_wake: bool = True) -> int:
+        return config.estimate_messages_tokens(
+            self._rendered_history(include_wake=include_wake)
+        )
 
 # -- 执行反馈(M7):阶段/工具步骤 ---------------------------------------
     def _step(self, key: str, title: str, running: bool = True) -> None:
@@ -2135,13 +1738,14 @@ class MemorySession:
         return (base + " " + text) if text else base
 
     def _last_user_text(self) -> str:
-        for event in reversed(self.store.events(self.session_id)):
-            if event.type == "user/message":
-                return str(event.data.get("text") or "")
-        return ""
+        events = self.store.events(self.session_id, types=("user/message",))
+        return str(events[-1].data.get("text") or "") if events else ""
 
     def projection_preview(self) -> tuple[list[dict[str, str]], int]:
         """给 /context 与 --dump 用。全新进程里没有 last_retrieval,就现场检索一次。"""
+        # 预览不在回合里,没有"本轮开始前"的值 —— 用最近一条用户消息(只影响
+        # 这一行的展示,不写任何状态)。
+        self._prev_user_at = self.store.last_user_at(self.session_id)
         result = self.last_retrieval
         if result is None:
             result = retrieve(
@@ -2181,10 +1785,14 @@ class MemorySession:
         return build_checkpoint_block(summaries)
 
     def _build_projection(
-        self, history: list[dict[str, str]], memory_text: str, evidence_text: str
+        self, history: list[TurnMessage], memory_text: str, evidence_text: str
     ) -> Projection:
         runtime_text = build_runtime_context(
-            self.settings, turn=self.turn_index, last_active=self.last_active,
+            self.settings, turn=self.turn_index,
+            # 只认**这一轮开始前**记下的值:落完 user/message 再查会查到这一轮自己。
+            # 预览路径(projection_preview)会先把它设成"最近一条",见那里。
+            prev_user_at=self._prev_user_at,
+            open_intervals=self.intervals.open_items(),
             surface=self.surface, session_id=self.session_id,
         )
         # ⭐ 人设**每轮现读**(D117):人格页保存完,下一轮就是新的她 —— 与聊天页那个
@@ -2194,12 +1802,17 @@ class MemorySession:
         persona = self.persona.state()
         persona_text = persona.full_text
         catalog = self.library.catalog_text()
-        system_text = identity + "\n\n" + persona_text + "\n\n" + catalog
+        # ⭐ D196:时间契约是**稳定段**(规则,不是数据),每轮同一串字节 → 吃缓存。
+        system_text = (
+            identity + "\n\n" + persona_text + "\n\n" + catalog
+            + "\n\n" + TIME_CONTRACT
+        )
         projection = self.projector.build(
             system_text=system_text,
             runtime_text=runtime_text,
             memory_text=memory_text,
-            history=history,
+            # ⭐ D196:历史在**模型视图**里才带上时间前缀;UI 用记录字段,不消费这里。
+            history=render_for_model(history, with_time=config.HISTORY_TIME_ENABLED),
             evidence_text=evidence_text,
             tools_tokens=self.tools_tokens(),
             checkpoint_text=self._checkpoint_text(),
@@ -2216,6 +1829,8 @@ class MemorySession:
                  "chars": len(persona_text), "tokens": config.estimate_tokens(persona_text)},
                 {"key": "catalog", "name": "技能目录(常驻;技能正文按需加载)",
                  "chars": len(catalog), "tokens": config.estimate_tokens(catalog)},
+                {"key": "time_contract", "name": "时间契约(稳定段:历史前缀/时长/区间)",
+                 "chars": len(TIME_CONTRACT), "tokens": config.estimate_tokens(TIME_CONTRACT)},
                 {"key": "runtime", "name": "运行时上下文(时间/时区/会话/轮次/入口)",
                  "chars": len(runtime_text), "tokens": config.estimate_tokens(runtime_text)},
             ],
@@ -2641,6 +2256,7 @@ class MemorySession:
                     {
                         "step": "repair-" + str(step),
                         "tools_sent": True,
+                        "source": SOURCE_REPAIR,
                         "prompt_tokens": int(repaired.usage.prompt_tokens or 0),
                         "completion_tokens": int(repaired.usage.completion_tokens or 0),
                         "total_tokens": int(repaired.usage.total_tokens or 0),
@@ -2668,14 +2284,7 @@ class MemorySession:
                     if tool_result.ok
                     else {"error": tool_result.error_code, "message": tool_result.message}
                 )
-                encoded = json.dumps(payload, ensure_ascii=False, default=str)
-                if len(encoded) > 4000:
-                    encoded = json.dumps(
-                        {"truncated": True,
-                         "note": "工具结果超过 4000 字符,下面是截断预览",
-                         "preview": encoded[:3600]},
-                        ensure_ascii=False,
-                    )
+                encoded = inline_tool_result(call.name, payload, session_id=self.session_id)
                 working.append(
                     {"role": "tool", "tool_call_id": call.id, "content": encoded}
                 )
@@ -2864,6 +2473,9 @@ class MemorySession:
                 log.turn = self.turn_index
         # 这一轮开始前的回执水位线:护栏靠它回答"这一轮到底写进去了什么"(D113)
         receipt_marks = self._receipt_marks()
+        # ⭐ D196:在落 user/message **之前**记下上一条用户消息的时刻 ——
+        #    运行时算"距上一条"用的就是它(落完之后再查会查到这一轮自己)。
+        self._prev_user_at = self.store.last_user_at(self.session_id)
         self.store.append(self.session_id, "turn/start", {"index": self.turn_index})
         # ⚠️ 唤醒的指令**不落 user/message**:落了之后,用户第二天打开聊天就会看到
         #    "19:00 你说:核对本周账本"。它只在本次请求里作为当前 user 输入存在;
@@ -2896,7 +2508,14 @@ class MemorySession:
         # 普通聊天照旧从事件日志读(它已经落过 user/message)。
         history = self.conversation_history()
         if wake:
-            history = history + [{"role": "user", "content": user_text}]
+            # 唤醒指令不落库,所以这里手工补一条**记录**(带时间,与普通消息同构)。
+            history = history + [
+                TurnMessage(
+                    role="user", content=user_text,
+                    at=self.settings.now().isoformat(timespec="seconds"),
+                    kind="wake",
+                )
+            ]
         projection = self._build_projection(history, memory_text, evidence_text)
         self.last_projection = projection
         self.emit(
@@ -2961,7 +2580,6 @@ class MemorySession:
             )
         self._turn_open = False
         self.total_usage = self.total_usage.merge(result.usage)
-        self.last_active = config.format_local(self.settings.now())
 
         self._write_back_heat(outcome.qa)
         # ⚠️ 回复已经落库了:**收尾失败不该让这一轮变成 error**(2026-10-18 审计修)。
@@ -3100,250 +2718,30 @@ class MemorySession:
         # ⚠️ 只刷本会话:家庭版共库,别人的桶没必要每轮重算;分母也按会话取。
         self.store.refresh_heat_cache(self.settings.now(), session_id=self.session_id)
 
-    # -- 压缩 -------------------------------------------------------------
-    def _uncompacted_events(self) -> list[Any]:
-        """还没被压过的 surface 事件(投影里模型真正看得见的那批)。"""
-        ranges = self.store.compacted_ranges(self.session_id)
-        last_end = max((end for _, end in ranges), default=0)
-        return [e for e in self.store.events(self.session_id, last_end + 1) if e.surface]
-
-    def _conversation_tokens(self, event: Any) -> int:
-        """这条事件在 conversation_history 里占多少 token。
-
-        ⚠️ **不能拿 json.dumps(event.data) 代替**:tool/result 的 JSON 很大,但它
-          根本不进对话历史;按它累计会让压缩提前很多就停住 —— 2026-11-21 真机
-          实测 41,759 只压到 31,225,原因就是这个(区间 3–1002 的 JSON 有 56,727
-          token,而其中真正的对话文字只有 9,662)。这里的口径必须与
-          config.estimate_messages_tokens(conversation_history()) 逐项一致。
-        """
-        if event.type not in ("user/message", "assistant/message"):
-            return 0
-        data = event.data or {}
-        total = config.estimate_tokens(str(data.get("text") or "")) + 8
-        # ⚠️ estimate_messages_tokens 对**每条消息**都加一次
-        #    estimate_tokens(reasoning_content or "") —— 空串也算 4 token。
-        #    少算这 4,811 条消息就差 3,244,选区会多压一截(2026-11-21 实测)。
-        if config.REPLAY_HISTORY_REASONING:
-            total += config.estimate_tokens(str(data.get("reasoning") or ""))
-        else:
-            total += config.estimate_tokens("")
-        return total
-
-    def _pick_range(
-        self, events: list[Any], total: int, target: int
-    ) -> tuple[int, int] | None:
-        """从已经扫好的事件里切一段:保留最近 6 条,其余按"压掉多少**对话文字**"取最旧的。
-
-        抽出来只为一件事:**手动压缩的状态展示与真正的选区用同一份算法**
-        (否则页面说"可压 20 条",真压时按另一套算 —— 那就是两份真相)。
-        """
-        if len(events) <= RECENT_EVENTS_KEPT:
-            return None
-        candidates = events[:-RECENT_EVENTS_KEPT]
-        to_compact = max(total - target, 0)
-        if to_compact <= 0:
-            return None
-        used = 0
-        end_index: int | None = None
-        for index, event in enumerate(candidates):
-            # ⚠️ 只累计"会进投影的对话文字" —— tool/result 再大也不算。
-            used += self._conversation_tokens(event)
-            # ⚠️ D184:问答转录的 assistant 提问不是**回合边界** —— 区间若正好切在
-            #    提问上,会把下面的 user 回答留在外面,摘要就变成"问了没答"。
-            #    只在真正的 assistant/message(最终答复)上收口。
-            if event.type == "assistant/message" and event.data.get("via") != "ask":
-                end_index = index
-            if used >= to_compact:
-                break
-        if end_index is None or end_index < 1:
-            return None
-        return candidates[0].seq, candidates[end_index].seq
-
+    # -- 压缩(实现搬到 compaction.py) -------------------------------------
     def pick_compaction_range(self) -> tuple[int, int] | None:
-        """决定这次压掉哪一段(返回 seq 区间),让**留下来的历史 = 目标保留量**。
-
-        ⭐ D134(用户 2026-10-16 拍板):目标是"历史压缩到当前的 20%",所以这里算的是
-        **该压掉多少**:`该压的 = 当前整段历史 − 目标保留量`。
-
-        ⚠️ 旧口径是反的:把"保留多少"当成"这次压掉多少",于是压完还剩 80%(实测踩到:
-        20 万的历史压完只剩 15.2 万,而目标是 3.9 万)。这一条特别容易写反,
-        由 `tests/test_m1.py::test_compaction_triggers_at_the_configured_number` 钉住。
-        """
-        events = self._uncompacted_events()
-        total = config.estimate_messages_tokens(self.conversation_history())
-        return self._pick_range(events, total, self.compaction_retain_budget())
+        return self._compaction.pick_compaction_range()
 
     def compaction_status(self) -> dict[str, Any]:
-        """给「手动压缩」用的只读状态:多少事、多少 token、压完留多少、能不能压。
-
-        ⚠️ "能不能压"必须调 `_pick_range` 而不是只看事件条数 —— 和历史太短、
-           没有完整助手边界、已经压到保留线一样,都算"没有可压区间"。
-        """
-        events = self._uncompacted_events()
-        total = config.estimate_messages_tokens(self.conversation_history())
-        target = self.compaction_retain_budget()
-        return {
-            "events": len(events),
-            "messages": sum(
-                1 for e in events if e.type in ("user/message", "assistant/message")
-            ),
-            "history_tokens": total,
-            "retain_tokens": target,
-            "recent_kept": RECENT_EVENTS_KEPT,
-            "compactable": self._pick_range(events, total, target) is not None,
-        }
+        return self._compaction.compaction_status()
 
     def compaction_retain_budget(self) -> int:
-        """⭐ D134:压缩后要保留多少 —— **当前历史上下文的 20%**(用户拍板)。
-
-        ⚠️ 口径是"**当前事件日志里那整段历史**",不是对话段预算、也不是投影里剩下的那些:
-           * 旧口径是 `BUDGET_CONVERSATION × 0.5` —— 说的是"预算的一半",与当时真有
-             12 万还是 3 万无关;
-           * 投影里的 `retained_tokens` 也不行:它已经被对话段预算**裁过**(实测踩到:
-             历史 12.8 万时投影里只剩 12 万,拿它乘 20% 会算出 2.4 万,而正确的是 2.56 万)。
-        复现:`tests/test_m1.py::test_compaction_triggers_at_the_configured_number`。
-        """
-        actual = config.estimate_messages_tokens(self.conversation_history())
-        if actual <= 0:
-            actual = int(getattr(self.last_projection, "retained_tokens", 0) or 0)
-        return max(1, int(actual * config.BUDGET_COMPACT_RETAIN_RATIO))
+        return self._compaction.compaction_retain_budget()
 
     async def compact_once(self, *, via: str = "auto") -> int | None:
-        """压一次最旧的未压缩区间。`via` 只用于留痕:auto / manual / cli。
-
-        ⭐ 手动入口与自动压缩**共用这一条**;区别只在调用方是否先确认。
-        """
-        before_tokens = config.estimate_messages_tokens(self.conversation_history())
-        self.last_compaction = {
-            "status": "nothing_to_compact",
-            "via": via,
-            "before_tokens": before_tokens,
-        }
-        picked = self.pick_compaction_range()
-        if picked is None:
-            return None
-        start_seq, end_seq = picked
-        range_events = self.store.events(self.session_id, start_seq, end_seq)
-        events = [e for e in range_events if e.type in COMPACTION_EVENT_TYPES]
-        if not events:
-            self.last_compaction.update(
-                status="nothing_to_compact", reason="empty_range",
-                start_seq=start_seq, end_seq=end_seq,
-            )
-            return None
-        # ⭐ 2026-11-07:标签从**整个区间**推(含 tool/result 与 ledger./health./study. 事件)——
-        #    只看进摘要的那三类推不出领域,这正是 tags 以前永远是 [] 的另一半原因。
-        tags = tags_from_events(range_events)
-        self.store.append(
-            self.session_id,
-            "compaction/start",
-            {"bucket": {"start_seq": start_seq, "end_seq": end_seq}, "via": via},
-        )
-        # 稳定性校验(设计深化 §1.3-③,照抄 DSH 的 assertStable):
-        # 摘要生成期间这个会话若又被追加了事件,说明区间还在长大 —— 放弃这一轮,
-        # 宁可不压,也不要压出一个"少了后半段"的摘要。
-        observed_last_seq = self.store.last_seq(self.session_id)
-        draft = await self.summarizer.summarize(
-            events, start_time=events[0].time, end_time=events[-1].time
-        )
-        if self.store.last_seq(self.session_id) != observed_last_seq:
-            self.store.append(
-                self.session_id,
-                "compaction/skipped",
-                {
-                    "bucket": {"start_seq": start_seq, "end_seq": end_seq},
-                    "reason": "unstable",
-                    "observed_last_seq": observed_last_seq,
-                    "via": via,
-                },
-            )
-            self.last_compaction.update(
-                status="skipped", reason="unstable",
-                start_seq=start_seq, end_seq=end_seq,
-            )
-            self.emit("compaction_skipped", reason="unstable")
-            return None
-        summary_id = self.store.upsert_summary(
-            session_id=self.session_id,
-            start_seq=start_seq,
-            end_seq=end_seq,
-            start_time=events[0].time,
-            end_time=events[-1].time,
-            text=draft.text,
-            anchors=draft.anchors,
-            tags=tags,
-            # 三档衰减(设计深化 §1.4):identity/decision 的桶 -> permanent,
-            # 无笔记无锚点的闲聊 -> temporary,其余 periodic。
-            category=classify_bucket(events),
-        )
-        self.store.append(
-            self.session_id,
-            "compaction/summary",
-            {
-                "summary_id": summary_id,
-                "bucket": {"start_seq": start_seq, "end_seq": end_seq},
-                "source": draft.source,
-                "valid": draft.valid,
-                "problems": list(draft.problems),
-                "tags": tags,
-                "via": via,
-            },
-        )
-        self.last_compaction.update(
-            status="compacted", summary_id=summary_id,
-            after_tokens=config.estimate_messages_tokens(self.conversation_history()),
-            start_seq=start_seq, end_seq=end_seq,
-        )
-        # 手动压缩发生在回合中间时,回合末尾的 _maybe_compact 还会拿**压缩前**的投影
-        # 再判一次(可能再压一次)。清掉它,让"刚压过"这件事对后续判断生效。
-        self.last_projection = None
-        self.emit("compaction", summary_id=summary_id, start_seq=start_seq, end_seq=end_seq)
-        return summary_id
+        return await self._compaction.compact_once(via=via)
 
     async def compact_manual(self) -> dict[str, Any]:
-        """用户主动要求的一次压缩(网页按钮 / `compact_context` 工具)。
-
-        ⚠️ **不加锁**:工具跑在 respond() 已持有的回合锁里;网页路由会自己拿锁。
-           在这里再拿一次同一把文件锁会死锁(同一进程也不保证可重入)。
-        """
-        before_tokens = config.estimate_messages_tokens(self.conversation_history())
-        target_tokens = max(
-            1, int(before_tokens * config.BUDGET_COMPACT_RETAIN_RATIO)
-        )
-        summary_id = await self.compact_once(via="manual")
-        after_tokens = config.estimate_messages_tokens(self.conversation_history())
-        report = dict(self.last_compaction or {})
-        if summary_id is not None:
-            return {
-                "ok": True,
-                "status": "compacted",
-                "summary_id": int(summary_id),
-                "before_tokens": before_tokens,
-                "after_tokens": after_tokens,
-                "target_tokens": target_tokens,
-                # 目标达不到时(最近几条原文必须留着)要如实告诉模型,别让它复述"只剩目标"。
-                "target_reached": after_tokens <= int(target_tokens * 1.1),
-                "start_seq": int(report.get("start_seq") or 0),
-                "end_seq": int(report.get("end_seq") or 0),
-                "note": "已压缩",
-            }
-        return {
-            "ok": False,
-            "status": str(report.get("status") or "nothing_to_compact"),
-            "reason": str(report.get("reason") or ""),
-            "before_tokens": before_tokens,
-            "after_tokens": after_tokens,
-            "target_tokens": target_tokens,
-            "note": "没有压缩",
-        }
+        return await self._compaction.compact_manual()
 
     async def _maybe_compact(self) -> None:
-        projection = self.last_projection
-        if projection is None:
-            return
-        if projection.dropped_turns == 0 and not projection.needs_compaction:
-            return
-        await self.compact_once()
+        await self._compaction._maybe_compact()
+
+    def _uncompacted_events(self):
+        return self._compaction._uncompacted_events()
+
+    def _conversation_tokens(self, event: Any) -> int:
+        return self._compaction._conversation_tokens(event)
 
     # -- 兼容 AgentLoop 的接口 -------------------------------------------
     def reset(self) -> None:

@@ -50,11 +50,25 @@ def cmd_intake(session, settings: config.Settings, args) -> int:
         print("没有领域库连接,无法录入。")
         return 1
     conn = session.assistant_conn
+    # D195:CLI 的拍照录入同样要落 token 账(以前识别/解题一条都不记)。
+    from .llm.usage_ledger import record_usage
+
+    vision_factory = _vision_client_factory(settings)
+    if vision_factory is not None:
+        base_factory = vision_factory
+
+        def vision_factory():  # noqa: F811 - 包一层只为挂账本
+            client = base_factory()
+            if hasattr(client, "usage_sink"):
+                client.usage_sink = lambda usage, meta: record_usage(
+                    session.store, session.session_id, usage, meta,
+                )
+            return client
     service = IntakeService(
         conn,
         study=session.study,
         media=MediaStore(conn),
-        client_factory=_vision_client_factory(settings),
+        client_factory=vision_factory,
     )
     student = (
         session.study.ensure_student(args.student)
@@ -289,27 +303,7 @@ def _print_phase_event(kind: str, data: dict) -> None:
         print("  [" + kind + "] " + str(data))
 
 
-def _make_console_survivable() -> None:
-    """让中文输出在"编码装不下"的控制台上也不至于把进程打死。
-
-    ⚠️ 真实踩过两处:GitHub Actions 的 Windows runner 控制台是 cp1252,
-    打印一句「== 家庭助手自检 ==」就 UnicodeEncodeError 退出,整个 CI 红;
-    用户把输出重定向到文件、或换成非中文代码页的终端时同样会遇到。
-
-    ⭐ 只改 errors(**不改 encoding**):能显示的照常显示,显示不了的变成 '?',
-    这样"打印一行帮助文字"永远不会比"真正要跑的任务"更致命。
-    """
-    import sys
-
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(errors="replace")
-        except (AttributeError, OSError, ValueError):
-            pass
-
-
 def main(argv: list[str] | None = None) -> int:
-    _make_console_survivable()
     parser = argparse.ArgumentParser(prog="la", description="家庭助手(本地优先的个人助理)")
     parser.add_argument("--once", metavar="TEXT", help="只跑一轮就退出")
     parser.add_argument("--check", action="store_true", help="打印环境与数据库自检后退出")

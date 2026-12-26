@@ -56,7 +56,7 @@ class AgentLoop:
         """system(含运行时上下文) + 最近对话。M1 会在这里加记忆热摘要块。"""
         self.turn_index += 1
         system = build_system_message(
-            self.settings, turn=self.turn_index, last_active=self.last_active
+            self.settings, turn=self.turn_index, prev_user_at=self.last_active
         )
         return [system, *self._trim_history()]
 
@@ -76,7 +76,7 @@ class AgentLoop:
     def projection_preview(self) -> tuple[list[dict[str, str]], int]:
         """给 /context 用:算一遍投影,但不推进轮次计数。"""
         system = build_system_message(
-            self.settings, turn=self.turn_index + 1, last_active=self.last_active
+            self.settings, turn=self.turn_index + 1, prev_user_at=self.last_active
         )
         messages = [system, *self._trim_history()]
         return messages, config.estimate_messages_tokens(messages)
@@ -103,7 +103,8 @@ class AgentLoop:
         result = await self.client.chat(messages, on_delta=on_delta)
 
         self.history.append({"role": "assistant", "content": result.text})
-        self.last_active = config.format_local(self.settings.now())
+        # ⭐ D196:存 ISO 而不是展示字符串 —— 运行时要用它算"距上一条"。
+        self.last_active = self.settings.now().isoformat(timespec="seconds")
         self.total_usage = self.total_usage.merge(result.usage)
         self.turns.append(
             TurnRecord(

@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}聊天 · 生活助手{% endblock %}
+{% block body %}
+<h1>聊天</h1>
+<p class="muted">模型:{{ model }}({{ provider }})。
+{% if read_only %}
+⚠️ 当前是**只读模式**(LA_READ_ONLY=1):所有写入被代码层直接拒绝,读操作照常。
+{% elif direct_write %}
+**写操作直接执行**(不再等你点确认)。每写一次都会给出回执与「撤销」按钮,不对就撤。
+想恢复"先确认再写":设 <code>LA_DIRECT_WRITE=0</code>;想彻底停写:设 <code>LA_READ_ONLY=1</code>。
+{% else %}
+当前是**确认模式**(LA_DIRECT_WRITE=0):需要确认的动作会停在待确认状态,请到对应页面手动完成。
+{% endif %}
+</p>
+
+<div class="card" id="receipt-tray">
+  <h2>最近的写入回执</h2>
+  {% if recent %}
+  <p class="muted">下面每一条都是**真的已经写进去了**的数据。撤销是就地生效的,不需要刷新。</p>
+  {% for item in recent %}
+  <div class="receipt{{ ' undone' if item.undone else '' }}" data-receipt-id="{{ item.id }}">
+    <div class="receipt-head">
+      <span class="receipt-dot">✎</span>
+      <span class="receipt-label">{{ item.label }}</span>
+      <span class="receipt-tag">[{{ item.domain }}] #{{ item.id }}</span>
+    </div>
+    {% if item.detail %}
+    <div class="receipt-meta">
+      {%- set d = item.detail -%}
+      {%- if d.amount_text %}{{ d.amount_text }}{% endif -%}
+      {%- if d.category %} · 分类 {{ d.category }}{% endif -%}
+      {%- if d.account %} · 账户 {{ d.account }}{% endif -%}
+      {%- if d.ts %} · {{ d.ts[:16] | replace('T', ' ') }}{% endif -%}
+      {%- if d.local_date and not d.ts %} · {{ d.local_date }}{% endif -%}
+    </div>
+    {% endif %}
+    {% if item.undone %}
+    <button type="button" class="receipt-undo" disabled>已撤销</button>
+    {% elif not item.undoable %}
+    <button type="button" class="receipt-undo" disabled title="这类写入没有反向操作">不可撤销</button>
+    {% else %}
+    <button type="button" class="receipt-undo">撤销这次写入</button>
+    {% endif %}
+  </div>
+  {% endfor %}
+  {% else %}
+  <p class="muted">还没有写入记录。这里的每一条回执都对应一次**已经落库**的写入,
+  撤回入口也在同一条上 —— 五个域共用这一个机制。</p>
+  {% endif %}
+</div>
+
+<div id="log" class="chat"></div>
+
+<form id="composer" class="bar" method="post" action="/chat/stream">
+  <input type="text" id="text" name="text" placeholder="说点什么…" autocomplete="off" required>
+  <button type="submit">发送</button>
+  <button type="button" id="stop" class="ghost" hidden>停止</button>
+</form>
+
+<template id="bubble">
+  <div class="msg"><div class="who"></div><div class="body"></div></div>
+</template>
+{% endblock %}

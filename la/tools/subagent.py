@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from ..base.phases import LIMIT_SUBAGENT_TOKENS
+from ..llm.usage_ledger import SOURCE_SUBAGENT
 from ..memory.anchors import extract_anchors
 from ..memory.search import extract_terms
 from .registry import clip_tokens
@@ -199,7 +200,9 @@ class LLMDigest:
                 [
                     {"role": "system", "content": prompt},
                     {"role": "user", "content": "<events>\n" + rendered[:20000] + "\n</events>"},
-                ]
+                ],
+                # D195:子代理是独立的一次模型调用,以前完全没进 token 账。
+                usage_source=SOURCE_SUBAGENT,
             )
             parsed = json.loads(_extract_json(result.text))
             status = str(parsed.get("status") or STATUS_EMPTY)

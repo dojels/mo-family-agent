@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from ... import config
 from ...memory.archive import now_iso
+from ...storage import db
 from .. import ownership
 from ..receipts import DOMAIN_CALENDAR, Receipt, ReceiptError, ReceiptLog
 from ..calendars.ical import (
@@ -236,43 +237,48 @@ class CalendarService:
         owner = ownership.owner_for_new(
             self.conn, ownership.DOMAIN_CALENDAR, getattr(self, "member_id", None)
         )
-        self.conn.execute(
-            "INSERT INTO app_events(calendar_id, uid, title, description, location, dtstart,"
-            " dtend, all_day, tzid, rrule, reminder_minutes, status, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?)",
-            (
-                calendar_id, event_uid, payload.title.strip(), payload.description,
-                payload.location, start.isoformat(timespec="seconds"),
-                end.isoformat(timespec="seconds"), 1 if payload.all_day else 0, tzid,
-                payload.rrule, max(int(payload.reminder_minutes), 0), now_iso(), now_iso(),
-            ),
-        )
-        if owner is not None:
+        # ⚠️ 事件 + 归属 + outbox + 回执 + 审计 = 一个事务。失败整体回滚,
+        #    不会留下"有日程但没有回执/发件箱"的半截状态。审计写失败由 AuditSink
+        #    自己降级(不抛),所以不会把成功的写入翻案。
+        with db.transaction(self.conn):
             self.conn.execute(
-                "UPDATE app_events SET owner_id = ?, reminder_target_member_id = ?"
-                " WHERE uid = ?",
-                (owner, owner, event_uid),
+                "INSERT INTO app_events(calendar_id, uid, title, description, location, dtstart,"
+                " dtend, all_day, tzid, rrule, reminder_minutes, status, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?)",
+                (
+                    calendar_id, event_uid, payload.title.strip(), payload.description,
+                    payload.location, start.isoformat(timespec="seconds"),
+                    end.isoformat(timespec="seconds"), 1 if payload.all_day else 0, tzid,
+                    payload.rrule, max(int(payload.reminder_minutes), 0), now_iso(), now_iso(),
+                ),
             )
-        self.conn.execute(
-            "INSERT INTO ops_outbox(event_type, payload, idempotency_key, created_at)"
-            " VALUES (?, ?, ?, ?)",
-            (
-                "calendar.event.created",
-                _json({"uid": event_uid, "title": payload.title, "start": start.isoformat(),
-                       "rrule": payload.rrule, "reminder_minutes": payload.reminder_minutes}),
-                "outbox:event:" + event_uid,
-                now_iso(),
-            ),
-        )
-        self._receipt_created(event_uid, payload, start=start, actor=actor, session_id=session_id)
-        self.conn.commit()
-        if self._audit is not None:
-            self._audit(
-                actor=actor, action="calendar.event.create", target="event:" + event_uid,
-                detail={"title": payload.title, "start": start.isoformat(), "rrule": payload.rrule},
-                session_id=session_id,
+            if owner is not None:
+                self.conn.execute(
+                    "UPDATE app_events SET owner_id = ?, reminder_target_member_id = ?"
+                    " WHERE uid = ?",
+                    (owner, owner, event_uid),
+                )
+            self.conn.execute(
+                "INSERT INTO ops_outbox(event_type, payload, idempotency_key, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (
+                    "calendar.event.created",
+                    _json({"uid": event_uid, "title": payload.title, "start": start.isoformat(),
+                           "rrule": payload.rrule, "reminder_minutes": payload.reminder_minutes}),
+                    "outbox:event:" + event_uid,
+                    now_iso(),
+                ),
             )
-            self.conn.commit()
+            self._receipt_created(
+                event_uid, payload, start=start, actor=actor, session_id=session_id,
+            )
+            if self._audit is not None:
+                self._audit(
+                    actor=actor, action="calendar.event.create", target="event:" + event_uid,
+                    detail={"title": payload.title, "start": start.isoformat(),
+                            "rrule": payload.rrule},
+                    session_id=session_id,
+                )
         event = self.get(event_uid)
         assert event is not None
         return event
@@ -296,27 +302,27 @@ class CalendarService:
             # 没有指定哪一次 = 改整个系列(或单次事件本身)
             start = _parse(new_start, event.tzid)
             end = _parse(payload["new_end"], event.tzid) if payload.get("new_end") else None
-            previous = {"dtstart": event.dtstart, "dtend": event.dtend, "title": event.title}
-            self.conn.execute(
-                "UPDATE app_events SET dtstart = ?, dtend = COALESCE(?, dtend),"
-                " title = COALESCE(?, title), updated_at = ? WHERE uid = ?",
-                (start.isoformat(timespec="seconds"),
-                 end.isoformat(timespec="seconds") if end else None,
-                 payload.get("new_title"), now_iso(), uid),
-            )
-            if self.receipts is not None:
-                self.receipts.record(
-                    kind="calendar.event",
-                    domain=DOMAIN_CALENDAR,
-                    label="改期 " + str(event.title)[:24] + " → " + start.strftime("%m-%d %H:%M"),
-                    detail={"uid": uid, "start": start.isoformat(timespec="seconds"),
-                            "mode": "series", "op": "reschedule"},
-                    undo_plan={"type": "event", "uid": uid, "op": "reschedule_series",
-                               "previous": previous, "event_id": event.id},
-                    actor=actor, session_id=session_id,
+            with db.transaction(self.conn):
+                previous = {"dtstart": event.dtstart, "dtend": event.dtend, "title": event.title}
+                self.conn.execute(
+                    "UPDATE app_events SET dtstart = ?, dtend = COALESCE(?, dtend),"
+                    " title = COALESCE(?, title), updated_at = ? WHERE uid = ?",
+                    (start.isoformat(timespec="seconds"),
+                     end.isoformat(timespec="seconds") if end else None,
+                     payload.get("new_title"), now_iso(), uid),
                 )
-            self.conn.commit()
-            self._emit("calendar.event.updated", {"uid": uid, "start": start.isoformat()})
+                if self.receipts is not None:
+                    self.receipts.record(
+                        kind="calendar.event",
+                        domain=DOMAIN_CALENDAR,
+                        label="改期 " + str(event.title)[:24] + " → " + start.strftime("%m-%d %H:%M"),
+                        detail={"uid": uid, "start": start.isoformat(timespec="seconds"),
+                                "mode": "series", "op": "reschedule"},
+                        undo_plan={"type": "event", "uid": uid, "op": "reschedule_series",
+                                   "previous": previous, "event_id": event.id},
+                        actor=actor, session_id=session_id,
+                    )
+                self._emit("calendar.event.updated", {"uid": uid, "start": start.isoformat()})
             return {"uid": uid, "mode": "series", **self.get(uid).as_dict()}
 
         recurrence = _parse(str(recurrence_id), event.tzid)
@@ -328,36 +334,36 @@ class CalendarService:
             start + duration if duration else start + timedelta(minutes=DEFAULT_DURATION_MINUTES)
         )
         range_mode = RANGE_THIS_AND_FUTURE if payload.get("this_and_future") else RANGE_SINGLE
-        previous = self._snapshot_override(event.id, recurrence.isoformat(), range_mode)
-        self._upsert_override(
-            event.id,
-            recurrence.isoformat(),
-            range_mode=range_mode,
-            dtstart=start.isoformat(timespec="seconds"),
-            dtend=end.isoformat(timespec="seconds"),
-            title=payload.get("new_title"),
-        )
-        if self.receipts is not None:
-            self.receipts.record(
-                kind="calendar.event",
-                domain=DOMAIN_CALENDAR,
-                label=("改期这一次 " if range_mode == RANGE_SINGLE else "改期此次及以后 ")
-                + str(event.title)[:20] + " → " + start.strftime("%m-%d %H:%M"),
-                detail={"uid": uid, "recurrence_id": recurrence.isoformat(),
-                        "start": start.isoformat(timespec="seconds"), "mode": range_mode,
-                        "op": "reschedule"},
-                undo_plan={"type": "event", "uid": uid, "op": "reschedule_override",
-                           "event_id": event.id, "recurrence_id": recurrence.isoformat(),
-                           "range_mode": range_mode, "previous": previous},
-                actor=actor, session_id=session_id,
+        # 例外 + 回执 + outbox 同一个事务:快照读也放在事务里,避免和写入交错。
+        with db.transaction(self.conn):
+            previous = self._snapshot_override(event.id, recurrence.isoformat(), range_mode)
+            self._upsert_override(
+                event.id,
+                recurrence.isoformat(),
+                range_mode=range_mode,
+                dtstart=start.isoformat(timespec="seconds"),
+                dtend=end.isoformat(timespec="seconds"),
+                title=payload.get("new_title"),
             )
-        # 例外与回执必须同一事务提交(以前 helper 自己 commit,回执在另一个事务里)
-        self.conn.commit()
-        self._emit(
-            "calendar.event.rescheduled",
-            {"uid": uid, "recurrence_id": recurrence.isoformat(),
-             "new_start": start.isoformat(), "range": range_mode},
-        )
+            if self.receipts is not None:
+                self.receipts.record(
+                    kind="calendar.event",
+                    domain=DOMAIN_CALENDAR,
+                    label=("改期这一次 " if range_mode == RANGE_SINGLE else "改期此次及以后 ")
+                    + str(event.title)[:20] + " → " + start.strftime("%m-%d %H:%M"),
+                    detail={"uid": uid, "recurrence_id": recurrence.isoformat(),
+                            "start": start.isoformat(timespec="seconds"), "mode": range_mode,
+                            "op": "reschedule"},
+                    undo_plan={"type": "event", "uid": uid, "op": "reschedule_override",
+                               "event_id": event.id, "recurrence_id": recurrence.isoformat(),
+                               "range_mode": range_mode, "previous": previous},
+                    actor=actor, session_id=session_id,
+                )
+            self._emit(
+                "calendar.event.rescheduled",
+                {"uid": uid, "recurrence_id": recurrence.isoformat(),
+                 "new_start": start.isoformat(), "range": range_mode},
+            )
         return {
             "uid": uid,
             "mode": "thisandfuture" if range_mode == RANGE_THIS_AND_FUTURE else "single",
@@ -378,46 +384,46 @@ class CalendarService:
         recurrence_id = payload.get("recurrence_id")
 
         if not recurrence_id:
-            self.conn.execute(
-                "UPDATE app_events SET status = 'cancelled', updated_at = ? WHERE uid = ?",
-                (now_iso(), uid),
+            with db.transaction(self.conn):
+                self.conn.execute(
+                    "UPDATE app_events SET status = 'cancelled', updated_at = ? WHERE uid = ?",
+                    (now_iso(), uid),
+                )
+                if self.receipts is not None:
+                    self.receipts.record(
+                        kind="calendar.event",
+                        domain=DOMAIN_CALENDAR,
+                        label="取消日程 " + str(event.title)[:28],
+                        detail={"uid": uid, "op": "cancel", "scope": "series"},
+                        undo_plan={"type": "event", "uid": uid, "op": "cancel_series",
+                                   "event_id": event.id},
+                        actor=actor, session_id=session_id,
+                    )
+                self._emit("calendar.event.cancelled", {"uid": uid, "scope": "series"})
+            return {"uid": uid, "scope": "series", "status": "cancelled"}
+
+        recurrence = _parse(str(recurrence_id), event.tzid)
+        with db.transaction(self.conn):
+            previous = self._snapshot_override(event.id, recurrence.isoformat(), RANGE_SINGLE)
+            self._upsert_override(
+                event.id, recurrence.isoformat(), range_mode=RANGE_SINGLE, is_cancelled=True
             )
             if self.receipts is not None:
                 self.receipts.record(
                     kind="calendar.event",
                     domain=DOMAIN_CALENDAR,
-                    label="取消日程 " + str(event.title)[:28],
-                    detail={"uid": uid, "op": "cancel", "scope": "series"},
-                    undo_plan={"type": "event", "uid": uid, "op": "cancel_series",
-                               "event_id": event.id},
+                    label="取消一次 " + str(event.title)[:20] + "(" + recurrence.strftime("%m-%d %H:%M") + ")",
+                    detail={"uid": uid, "op": "cancel", "scope": "single",
+                            "recurrence_id": recurrence.isoformat()},
+                    undo_plan={"type": "event", "uid": uid, "op": "cancel_single",
+                               "event_id": event.id, "recurrence_id": recurrence.isoformat(),
+                               "range_mode": RANGE_SINGLE, "previous": previous},
                     actor=actor, session_id=session_id,
                 )
-            self.conn.commit()
-            self._emit("calendar.event.cancelled", {"uid": uid, "scope": "series"})
-            return {"uid": uid, "scope": "series", "status": "cancelled"}
-
-        recurrence = _parse(str(recurrence_id), event.tzid)
-        previous = self._snapshot_override(event.id, recurrence.isoformat(), RANGE_SINGLE)
-        self._upsert_override(
-            event.id, recurrence.isoformat(), range_mode=RANGE_SINGLE, is_cancelled=True
-        )
-        if self.receipts is not None:
-            self.receipts.record(
-                kind="calendar.event",
-                domain=DOMAIN_CALENDAR,
-                label="取消一次 " + str(event.title)[:20] + "(" + recurrence.strftime("%m-%d %H:%M") + ")",
-                detail={"uid": uid, "op": "cancel", "scope": "single",
-                        "recurrence_id": recurrence.isoformat()},
-                undo_plan={"type": "event", "uid": uid, "op": "cancel_single",
-                           "event_id": event.id, "recurrence_id": recurrence.isoformat(),
-                           "range_mode": RANGE_SINGLE, "previous": previous},
-                actor=actor, session_id=session_id,
+            self._emit(
+                "calendar.event.cancelled",
+                {"uid": uid, "scope": "single", "recurrence_id": recurrence.isoformat()},
             )
-        self.conn.commit()
-        self._emit(
-            "calendar.event.cancelled",
-            {"uid": uid, "scope": "single", "recurrence_id": recurrence.isoformat()},
-        )
         return {
             "uid": uid,
             "scope": "single",
@@ -550,6 +556,11 @@ class CalendarService:
         }
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        """写一条 outbox 事件。**不 commit**:由调用方的 db.transaction() 统一提交。
+
+        ⚠️ 以前这里自己 commit —— 调用方即使套了事务也会被它提前提交,
+        回执/业务行就会和 outbox 分裂成两个事务。
+        """
         self.conn.execute(
             "INSERT INTO ops_outbox(event_type, payload, idempotency_key, created_at)"
             " VALUES (?, ?, ?, ?)",
@@ -560,7 +571,6 @@ class CalendarService:
                 now_iso(),
             ),
         )
-        self.conn.commit()
 
     # -- 展开与导出 -------------------------------------------------------
     def expand(

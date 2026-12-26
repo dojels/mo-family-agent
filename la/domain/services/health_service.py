@@ -22,8 +22,11 @@ from zoneinfo import ZoneInfo
 
 from ... import config
 from ...memory.archive import now_iso
+from ...storage import db
 from .. import ownership
 from ..receipts import DOMAIN_HEALTH, Receipt, ReceiptError, ReceiptLog
+from ..health.errors import HealthError
+from ..health.queries import HealthQueries
 from ..health.apple_health import (
     WORKOUT_FALLBACK,
     WORKOUT_TYPES,
@@ -32,21 +35,15 @@ from ..health.apple_health import (
 )
 from ..health.metrics import (
     ACTIVITY_LABELS,
-    DEFAULT_ALPHA,
-    EWMA_LAG_DAYS,
     FORMULA_ERROR_KCAL,
-    KCAL_PER_KG_FAT,
     MIN_DAYS_FOR_ESTIMATE,
-    EnergyBalance,
     energy_balance,
     ewma_trend,
     intensity_label,
     kcal_from_met,
     met_minutes,
     mifflin_st_jeor,
-    tdee,
     tdee_from_history,
-    weekly_rate,
 )
 from ..schemas.health import (
     DAY_METRIC_FIELDS,
@@ -255,8 +252,6 @@ def _circular_spread_hours(values: list[float]) -> float:
     return math.sqrt(-2.0 * math.log(length)) * 24.0 / (2.0 * math.pi)
 
 
-class HealthError(RuntimeError):
-    """健康域的领域错误。"""
 
 
 @dataclass
@@ -299,8 +294,12 @@ class HealthService:
         self._audit = audit
         self._now = now_provider
         self.tzid = tzid
-        # 统一写入回执(M7)
+        # 统一写入回执(M7)。给了就在每次写入时记一条,前端据此显示"写了什么 + 撤销"。
         self.receipts = receipts
+        self._queries = HealthQueries(
+            conn, now=self._current_time, owner_clause=self._owner_clause,
+            aggregate_rule=self._aggregate_rule, workout_amount_text=workout_amount_text,
+        )
 
     def _current_time(self) -> datetime:
         if self._now is not None:
@@ -349,29 +348,20 @@ class HealthService:
         updates = {key: value for key, value in fields.items() if key in allowed and value is not None}
         if updates:
             assignments = ", ".join(key + " = ?" for key in updates)
-            self.conn.execute(
-                "UPDATE app_profiles SET " + assignments + ", updated_at = ?",
-                [*updates.values(), now_iso()],
-            )
-            self.conn.commit()
+            with db.transaction(self.conn):
+                self.conn.execute(
+                    "UPDATE app_profiles SET " + assignments + ", updated_at = ?",
+                    [*updates.values(), now_iso()],
+                )
         return self.profile()
 
     def metric_type(self, code: str) -> sqlite3.Row:
-        row = self.conn.execute(
-            "SELECT * FROM app_metric_types WHERE code = ?", (code,)
-        ).fetchone()
-        if row is None:
-            known = [item[0] for item in self.conn.execute(
-                "SELECT code FROM app_metric_types ORDER BY id")]
-            raise HealthError("未知指标: " + code + ";可用指标:" + "/".join(known))
-        return row
+        return self._queries.metric_type(code)
+
 
     def list_metric_types(self) -> list[dict[str, Any]]:
-        return [
-            {"code": row["code"], "name": row["name"], "unit": row["unit"],
-             "decimals": int(row["decimals"])}
-            for row in self.conn.execute("SELECT * FROM app_metric_types ORDER BY id")
-        ]
+        return self._queries.list_metric_types()
+
 
     # -- 测量 -------------------------------------------------------------
     def log_measurement(
@@ -386,73 +376,72 @@ class HealthService:
         #    "新建"与"覆盖旧值"——否则一撤销就把用户原来那条记录也删了。
         measured_at = moment.isoformat(timespec="seconds")
         owner = self._owner_for_new()
-        existing = self.conn.execute(
-            "SELECT id, value, unit, note FROM app_measurements"
-            " WHERE metric_code = ? AND measured_at = ?"
-            " AND source = ? AND owner_id IS ?",
-            (payload.metric_code, measured_at, payload.source, owner),
-        ).fetchone()
-        self.conn.execute(
-            "INSERT INTO app_measurements(metric_code, value, unit, measured_at, local_date,"
-            " source, note, created_at, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT DO UPDATE SET"
-            " value = excluded.value, note = excluded.note",
-            (
-                payload.metric_code, float(payload.value), metric["unit"],
-                measured_at, self._local_date(moment),
-                payload.source, payload.note, now_iso(), owner,
-            ),
-        )
-        row = self.conn.execute(
-            "SELECT id FROM app_measurements WHERE metric_code = ? AND measured_at = ?"
-            " AND source = ? AND owner_id IS ?",
-            (payload.metric_code, measured_at, payload.source, owner),
-        ).fetchone()
-        if receipt and self.receipts is not None and row is not None:
-            amount = round(float(payload.value), int(metric["decimals"]))
-            self.receipts.record(
-                kind="health.measurement",
-                domain=DOMAIN_HEALTH,
-                label="记 " + str(metric["name"]) + " " + str(amount) + str(metric["unit"]),
-                detail={
-                    "id": int(row["id"]),
-                    "metric_code": payload.metric_code,
-                    "metric_name": metric["name"],
-                    "value": float(payload.value),
-                    "unit": metric["unit"],
-                    "measured_at": measured_at,
-                    "op": "overwrite" if existing is not None else "create",
-                },
-                undo_plan={
-                    "type": "row",
-                    "table": "app_measurements",
-                    "row_id": int(row["id"]),
-                    "before": (
-                        # value 之外还要还原 unit/note:覆盖一条带备注的测量后撤销,
-                        # 旧实现只写回 value,备注永久丢了(2026-10-18 审计)。
-                        {"value": float(existing["value"]),
-                         "unit": existing["unit"], "note": existing["note"]}
-                        if existing is not None else None
-                    ),
-                },
-                actor=actor,
-                session_id=session_id,
+        with db.transaction(self.conn):
+            existing = self.conn.execute(
+                "SELECT id, value, unit, note FROM app_measurements"
+                " WHERE metric_code = ? AND measured_at = ?"
+                " AND source = ? AND owner_id IS ?",
+                (payload.metric_code, measured_at, payload.source, owner),
+            ).fetchone()
+            self.conn.execute(
+                "INSERT INTO app_measurements(metric_code, value, unit, measured_at, local_date,"
+                " source, note, created_at, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT DO UPDATE SET"
+                " value = excluded.value, note = excluded.note",
+                (
+                    payload.metric_code, float(payload.value), metric["unit"],
+                    measured_at, self._local_date(moment),
+                    payload.source, payload.note, now_iso(), owner,
+                ),
             )
-        self.conn.commit()
-        self._emit(
-            "health.measurement.logged",
-            {"metric": payload.metric_code, "value": float(payload.value)},
-            key="health.measurement:" + payload.metric_code + ":"
-            + moment.isoformat(timespec="seconds"),
-        )
-        if self._audit is not None:
-            self._audit(
-                actor=actor, action="health.measurement.log",
-                target="metric:" + payload.metric_code,
-                detail={"value": float(payload.value), "source": payload.source},
-                session_id=session_id,
+            row = self.conn.execute(
+                "SELECT id FROM app_measurements WHERE metric_code = ? AND measured_at = ?"
+                " AND source = ? AND owner_id IS ?",
+                (payload.metric_code, measured_at, payload.source, owner),
+            ).fetchone()
+            if receipt and self.receipts is not None and row is not None:
+                amount = round(float(payload.value), int(metric["decimals"]))
+                self.receipts.record(
+                    kind="health.measurement",
+                    domain=DOMAIN_HEALTH,
+                    label="记 " + str(metric["name"]) + " " + str(amount) + str(metric["unit"]),
+                    detail={
+                        "id": int(row["id"]),
+                        "metric_code": payload.metric_code,
+                        "metric_name": metric["name"],
+                        "value": float(payload.value),
+                        "unit": metric["unit"],
+                        "measured_at": measured_at,
+                        "op": "overwrite" if existing is not None else "create",
+                    },
+                    undo_plan={
+                        "type": "row",
+                        "table": "app_measurements",
+                        "row_id": int(row["id"]),
+                        "before": (
+                            # value 之外还要还原 unit/note:覆盖一条带备注的测量后撤销,
+                            # 旧实现只写回 value,备注永久丢了(2026-10-18 审计)。
+                            {"value": float(existing["value"]),
+                             "unit": existing["unit"], "note": existing["note"]}
+                            if existing is not None else None
+                        ),
+                    },
+                    actor=actor,
+                    session_id=session_id,
+                )
+            self._emit(
+                "health.measurement.logged",
+                {"metric": payload.metric_code, "value": float(payload.value)},
+                key="health.measurement:" + payload.metric_code + ":"
+                + moment.isoformat(timespec="seconds"),
             )
-            self.conn.commit()
+            if self._audit is not None:
+                self._audit(
+                    actor=actor, action="health.measurement.log",
+                    target="metric:" + payload.metric_code,
+                    detail={"value": float(payload.value), "source": payload.source},
+                    session_id=session_id,
+                )
         return {
             "metric_code": payload.metric_code,
             "value": float(payload.value),
@@ -466,17 +455,8 @@ class HealthService:
         }
 
     def latest(self, metric_code: str) -> dict[str, Any] | None:
-        clause, params = self._owner_clause()
-        row = self.conn.execute(
-            "SELECT * FROM app_measurements WHERE metric_code = ? AND " + clause
-            + " ORDER BY measured_at DESC LIMIT 1",
-            (metric_code, *params),
-        ).fetchone()
-        if row is None:
-            return None
-        return {"metric_code": row["metric_code"], "value": float(row["value"]),
-                "unit": row["unit"], "measured_at": row["measured_at"],
-                "local_date": row["local_date"]}
+        return self._queries.latest(metric_code)
+
 
     def _aggregate_rule(self, metric_code: str) -> str:
         """这个指标一天里的多条记录怎么合成一个数。
@@ -492,92 +472,16 @@ class HealthService:
         return str(row["aggregate"] or "avg")
 
     def daily_values(self, metric_code: str, *, days: int = 90) -> list[tuple[str, float]]:
-        """按天聚合。**规则来自字典**:步数是加总,体重是平均,最大摄氧量取最后一条。
+        return self._queries.daily_values(metric_code, days=days)
 
-        ⚠️ 2026-11-11:以前写死 AVG。iPhone 的步数一天有几十条记录,
-        取平均会把「今天 8000 步」显示成「平均每段 60 步」—— 静默错一个量级。
-        """
-        since = (self._current_time() - timedelta(days=days)).date().isoformat()
-        clause, params = self._owner_clause()
-        rule = self._aggregate_rule(metric_code)
-        if rule == "last":
-            rows = self.conn.execute(
-                "SELECT local_date, value AS v FROM app_measurements m"
-                " WHERE metric_code = ? AND local_date >= ? AND " + clause
-                + " AND measured_at = (SELECT MAX(measured_at) FROM app_measurements x"
-                "   WHERE x.metric_code = m.metric_code AND x.local_date = m.local_date"
-                "   AND x.owner_id IS m.owner_id)"
-                " GROUP BY local_date ORDER BY local_date",
-                (metric_code, since, *params),
-            ).fetchall()
-        else:
-            expression = {
-                "sum": "SUM(value)", "avg": "AVG(value)",
-                "min": "MIN(value)", "max": "MAX(value)",
-            }.get(rule, "AVG(value)")
-            rows = self.conn.execute(
-                "SELECT local_date, " + expression + " AS v FROM app_measurements"
-                " WHERE metric_code = ? AND local_date >= ? AND " + clause
-                + " GROUP BY local_date ORDER BY local_date",
-                (metric_code, since, *params),
-            ).fetchall()
-        return [(row["local_date"], float(row["v"])) for row in rows]
 
     def recent_workouts(self, *, limit: int = 20) -> list[dict[str, Any]]:
-        """最近的运动记录。**带 owner 过滤** —— 页面以前直接查表,家庭版会串数据。"""
-        clause, params = self._owner_clause()
-        rows = self.conn.execute(
-            "SELECT ts, local_date, kind, duration_min, distance_km, reps, kcal, source"
-            " FROM app_workouts WHERE " + clause + " ORDER BY ts DESC LIMIT ?",
-            (*params, max(1, int(limit))),
-        ).fetchall()
-        #: 每条都带一句「量」的文案与拆开的数字 —— 页面与模型都用它,
-        #: 免得两边各写一份格式化(小数位、单位最容易打架)。
-        result: list[dict[str, Any]] = []
-        for row in rows:
-            item = dict(row)
-            item["amount_text"] = workout_amount_text(
-                item["duration_min"], item["distance_km"], item["reps"]
-            )
-            item["distance_text"] = (
-                "" if item["distance_km"] is None
-                else "{:.2f}".format(float(item["distance_km"])).rstrip("0").rstrip(".")
-            )
-            result.append(item)
-        return result
+        return self._queries.recent_workouts(limit=limit)
+
 
     def trend(self, query: TrendQuery | dict[str, Any] | None = None) -> TrendResult:
-        if query is None:
-            query = TrendQuery()
-        if not isinstance(query, TrendQuery):
-            query = TrendQuery.model_validate(query)
-        metric = self.metric_type(query.metric_code)
-        samples = self.daily_values(query.metric_code, days=query.days)
-        points = ewma_trend(samples, alpha=DEFAULT_ALPHA)
-        rate = weekly_rate(points)
-        summary = ""
-        if points:
-            latest = points[-1]
-            summary = (
-                "最近一次 " + str(round(latest.value, int(metric["decimals"])))
-                + metric["unit"] + ",趋势值 "
-                + str(round(latest.trend, int(metric["decimals"]))) + metric["unit"]
-            )
-            if rate is not None:
-                direction = "上升" if rate > 0 else "下降"
-                summary += ";" + str(query.days) + " 天里趋势" + direction + "约 "
-                summary += str(round(abs(rate), 2)) + metric["unit"] + "/周"
-        else:
-            summary = "这段时间没有 " + metric["name"] + " 的记录。"
-        return TrendResult(
-            metric_code=query.metric_code,
-            unit=metric["unit"],
-            days=query.days,
-            points=[point.as_dict() for point in points],
-            weekly_rate=round(rate, 3) if rate is not None else None,
-            trend_lag_days=EWMA_LAG_DAYS,
-            summary=summary + "(趋势线有约 " + str(EWMA_LAG_DAYS) + " 天滞后,属正常)",
-        )
+        return self._queries.trend(query)
+
 
     # -- 运动与进食 -------------------------------------------------------
     def log_workout(
@@ -597,37 +501,37 @@ class HealthService:
         amount_text = workout_amount_text(
             payload.duration_min, payload.distance_km, payload.reps
         )
-        cursor = self.conn.execute(
-            "INSERT INTO app_workouts(ts, local_date, kind, activity_id, duration_min,"
-            " distance_km, reps, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                moment.isoformat(timespec="seconds"), self._local_date(moment),
-                payload.activity, activity_id, payload.duration_min,
-                payload.distance_km, payload.reps, payload.note, now_iso(),
-            ),
-        )
-        self._stamp_owner("app_workouts", int(cursor.lastrowid or 0), owner)
-        if self.receipts is not None:
-            self.receipts.record(
-                kind="health.workout",
-                domain=DOMAIN_HEALTH,
-                label="记运动 " + str(payload.activity) + " " + amount_text,
-                detail={"id": int(cursor.lastrowid or 0), "activity": payload.activity,
-                        "duration_min": payload.duration_min,
-                        "distance_km": payload.distance_km, "reps": payload.reps,
-                        "amount_text": amount_text,
-                        "local_date": self._local_date(moment)},
-                undo_plan={"type": "row", "table": "app_workouts",
-                           "row_id": int(cursor.lastrowid or 0), "before": None},
-                actor=actor, session_id=session_id,
+        with db.transaction(self.conn):
+            cursor = self.conn.execute(
+                "INSERT INTO app_workouts(ts, local_date, kind, activity_id, duration_min,"
+                " distance_km, reps, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    moment.isoformat(timespec="seconds"), self._local_date(moment),
+                    payload.activity, activity_id, payload.duration_min,
+                    payload.distance_km, payload.reps, payload.note, now_iso(),
+                ),
             )
-        self.conn.commit()
-        self._emit(
-            "health.workout.logged",
-            {"activity": payload.activity, "minutes": payload.duration_min,
-             "distance_km": payload.distance_km, "reps": payload.reps},
-            key="health.workout:" + uuid.uuid4().hex[:12],
-        )
+            self._stamp_owner("app_workouts", int(cursor.lastrowid or 0), owner)
+            if self.receipts is not None:
+                self.receipts.record(
+                    kind="health.workout",
+                    domain=DOMAIN_HEALTH,
+                    label="记运动 " + str(payload.activity) + " " + amount_text,
+                    detail={"id": int(cursor.lastrowid or 0), "activity": payload.activity,
+                            "duration_min": payload.duration_min,
+                            "distance_km": payload.distance_km, "reps": payload.reps,
+                            "amount_text": amount_text,
+                            "local_date": self._local_date(moment)},
+                    undo_plan={"type": "row", "table": "app_workouts",
+                               "row_id": int(cursor.lastrowid or 0), "before": None},
+                    actor=actor, session_id=session_id,
+                )
+            self._emit(
+                "health.workout.logged",
+                {"activity": payload.activity, "minutes": payload.duration_min,
+                 "distance_km": payload.distance_km, "reps": payload.reps},
+                key="health.workout:" + uuid.uuid4().hex[:12],
+            )
         result = {
             "activity": payload.activity,
             "duration_min": payload.duration_min,
@@ -730,7 +634,7 @@ class HealthService:
         self.conn.commit()
         return "已把目标 #" + str(goal_id) + " 置为放弃(历史还在,不再算进度)"
 
-    def ensure_food(self, name: str, unit: str = "份", kcal_per_unit: float | None = None) -> int:
+    def ensure_food(self, name: str, unit: str = "份", kcal_per_unit: float | None = None, *, commit: bool = True) -> int:
         row = self.conn.execute(
             "SELECT id, kcal_per_unit FROM app_foods WHERE name = ? AND unit = ?", (name, unit)
         ).fetchone()
@@ -740,14 +644,14 @@ class HealthService:
                     "UPDATE app_foods SET kcal_per_unit = ?, cached_at = ? WHERE id = ?",
                     (float(kcal_per_unit), now_iso(), row["id"]),
                 )
-                self.conn.commit()
+                if commit: self.conn.commit()
             return int(row["id"])
         cursor = self.conn.execute(
             "INSERT INTO app_foods(name, unit, kcal_per_unit, source, cached_at)"
             " VALUES (?, ?, ?, 'manual', ?)",
             (name, unit, float(kcal_per_unit) if kcal_per_unit is not None else None, now_iso()),
         )
-        self.conn.commit()
+        if commit: self.conn.commit()
         return int(cursor.lastrowid or 0)
 
     def log_food(
@@ -756,41 +660,41 @@ class HealthService:
     ) -> dict[str, Any]:
         if not isinstance(payload, FoodLogCreate):
             payload = FoodLogCreate.model_validate(payload)
-        food_id = self.ensure_food(payload.food_name, payload.unit, payload.kcal_per_unit)
-        row = self.conn.execute("SELECT * FROM app_foods WHERE id = ?", (food_id,)).fetchone()
-        per_unit = row["kcal_per_unit"]
-        kcal = float(per_unit) * float(payload.amount) if per_unit is not None else None
         moment = self._parse(payload.ts)
         owner = self._owner_for_new()
-        cursor = self.conn.execute(
-            "INSERT INTO app_food_logs(ts, local_date, meal_type, food_id, amount, kcal, note,"
-            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                moment.isoformat(timespec="seconds"), self._local_date(moment),
-                payload.meal_type, food_id, float(payload.amount), kcal, None, now_iso(),
-            ),
-        )
-        self._stamp_owner("app_food_logs", int(cursor.lastrowid or 0), owner)
-        if self.receipts is not None:
-            kcal_text = (" 约 " + str(round(kcal)) + " 千卡") if kcal is not None else ""
-            self.receipts.record(
-                kind="health.food",
-                domain=DOMAIN_HEALTH,
-                label="记进食 " + str(payload.food_name)[:20] + kcal_text,
-                detail={"id": int(cursor.lastrowid or 0), "food": payload.food_name,
-                        "amount": float(payload.amount), "unit": payload.unit,
-                        "kcal": round(kcal) if kcal is not None else None,
-                        "local_date": self._local_date(moment)},
-                undo_plan={"type": "row", "table": "app_food_logs",
-                           "row_id": int(cursor.lastrowid or 0), "before": None},
-                actor=actor, session_id=session_id,
+        with db.transaction(self.conn):
+            food_id = self.ensure_food(payload.food_name, payload.unit, payload.kcal_per_unit, commit=False)
+            row = self.conn.execute("SELECT * FROM app_foods WHERE id = ?", (food_id,)).fetchone()
+            per_unit = row["kcal_per_unit"]
+            kcal = float(per_unit) * float(payload.amount) if per_unit is not None else None
+            cursor = self.conn.execute(
+                "INSERT INTO app_food_logs(ts, local_date, meal_type, food_id, amount, kcal, note,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    moment.isoformat(timespec="seconds"), self._local_date(moment),
+                    payload.meal_type, food_id, float(payload.amount), kcal, None, now_iso(),
+                ),
             )
-        self.conn.commit()
-        self._emit(
-            "health.food.logged",
-            {"food": payload.food_name, "amount": float(payload.amount), "kcal": kcal},
-            key="health.food:" + uuid.uuid4().hex[:12],
-        )
+            self._stamp_owner("app_food_logs", int(cursor.lastrowid or 0), owner)
+            if self.receipts is not None:
+                kcal_text = (" 约 " + str(round(kcal)) + " 千卡") if kcal is not None else ""
+                self.receipts.record(
+                    kind="health.food",
+                    domain=DOMAIN_HEALTH,
+                    label="记进食 " + str(payload.food_name)[:20] + kcal_text,
+                    detail={"id": int(cursor.lastrowid or 0), "food": payload.food_name,
+                            "amount": float(payload.amount), "unit": payload.unit,
+                            "kcal": round(kcal) if kcal is not None else None,
+                            "local_date": self._local_date(moment)},
+                    undo_plan={"type": "row", "table": "app_food_logs",
+                               "row_id": int(cursor.lastrowid or 0), "before": None},
+                    actor=actor, session_id=session_id,
+                )
+            self._emit(
+                "health.food.logged",
+                {"food": payload.food_name, "amount": float(payload.amount), "kcal": kcal},
+                key="health.food:" + uuid.uuid4().hex[:12],
+            )
         return {
             "food": payload.food_name,
             "amount": float(payload.amount),
@@ -1574,51 +1478,30 @@ class HealthService:
     def create_goal(self, payload: HealthGoalCreate | dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, HealthGoalCreate):
             payload = HealthGoalCreate.model_validate(payload)
-        cursor = self.conn.execute(
-            "INSERT INTO app_health_goals(metric, target_value, start_value, target_date,"
-            " status, created_at) VALUES (?, ?, ?, ?, 'active', ?)",
-            (payload.metric, float(payload.target_value), payload.start_value,
-             payload.target_date, now_iso()),
-        )
-        goal_id = int(cursor.lastrowid or 0)
-        if self.receipts is not None:
-            self.receipts.record(
-                kind="health.goal",
-                domain=DOMAIN_HEALTH,
-                label="设健康目标 " + str(payload.metric) + " 到 " + str(payload.target_value),
-                detail={"id": goal_id, "metric": payload.metric,
-                        "target_value": float(payload.target_value)},
-                # 目标不删行,撤销 = 置为 abandoned(历史与进度还在,只是不再算数)
-                undo_plan={"type": "health_goal", "goal_id": goal_id},
-                actor="agent",
+        with db.transaction(self.conn):
+            cursor = self.conn.execute(
+                "INSERT INTO app_health_goals(metric, target_value, start_value, target_date,"
+                " status, created_at) VALUES (?, ?, ?, ?, 'active', ?)",
+                (payload.metric, float(payload.target_value), payload.start_value,
+                 payload.target_date, now_iso()),
             )
-        self.conn.commit()
+            goal_id = int(cursor.lastrowid or 0)
+            if self.receipts is not None:
+                self.receipts.record(
+                    kind="health.goal",
+                    domain=DOMAIN_HEALTH,
+                    label="设健康目标 " + str(payload.metric) + " 到 " + str(payload.target_value),
+                    detail={"id": goal_id, "metric": payload.metric,
+                            "target_value": float(payload.target_value)},
+                    # 目标不删行,撤销 = 置为 abandoned(历史与进度还在,只是不再算数)
+                    undo_plan={"type": "health_goal", "goal_id": goal_id},
+                    actor="agent",
+                )
         return self.goal_progress(goal_id)
 
     def goal_progress(self, goal_id: int) -> dict[str, Any]:
-        row = self.conn.execute(
-            "SELECT * FROM app_health_goals WHERE id = ?", (goal_id,)
-        ).fetchone()
-        if row is None:
-            raise HealthError("目标不存在: " + str(goal_id))
-        latest = self.latest(row["metric"])
-        current = float(latest["value"]) if latest else None
-        start = row["start_value"]
-        target = float(row["target_value"])
-        progress = None
-        if current is not None and start is not None and abs(target - float(start)) > 1e-9:
-            progress = (current - float(start)) / (target - float(start))
-        return {
-            "id": int(row["id"]),
-            "metric": row["metric"],
-            "target_value": target,
-            "start_value": start,
-            "current_value": current,
-            "progress": round(progress, 3) if progress is not None else None,
-            "status": row["status"],
-            "note": "进度由领域数据算出,不来自记忆",
-            "source": "health",
-        }
+        return self._queries.goal_progress(goal_id)
+
 
     def daily_summary(self, local_date: str | None = None) -> dict[str, Any]:
         day = local_date or self._local_date(self._current_time())
@@ -1670,10 +1553,10 @@ class HealthService:
 
     # -- 内部 -------------------------------------------------------------
     def _emit(self, event_type: str, payload: dict[str, Any], key: str) -> None:
+        """写一条 outbox。**不 commit** —— 调用方用 db.transaction() 统一提交。"""
         self.conn.execute(
             "INSERT OR IGNORE INTO ops_outbox(event_type, payload, idempotency_key, created_at)"
             " VALUES (?, ?, ?, ?)",
             (event_type, json.dumps(payload, ensure_ascii=False, default=str),
              "outbox:" + key, now_iso()),
         )
-        self.conn.commit()

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}生活助手{% endblock %}</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<nav class="top">
+  <span class="brand">生活助手</span>
+  <a href="/chat" class="{{ 'on' if page == 'chat' else '' }}">聊天</a>
+  <a href="/ledger" class="{{ 'on' if page == 'ledger' else '' }}">账本</a>
+  <a href="/calendar" class="{{ 'on' if page == 'calendar' else '' }}">日历</a>
+  <a href="/health" class="{{ 'on' if page == 'health' else '' }}">健康</a>
+  <a href="/study" class="{{ 'on' if page == 'study' else '' }}">错题</a>
+  <a href="/memory" class="{{ 'on' if page == 'memory' else '' }}">记忆</a>
+</nav>
+<main>
+{% block body %}{% endblock %}
+</main>
+<footer>
+  数据全部在本机。写入动作是普通表单提交 —— 关掉 JavaScript 也照样能用。
+</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

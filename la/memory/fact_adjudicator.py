@@ -24,6 +24,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
+from ..llm.usage_ledger import SOURCE_ADJUDICATE
 from . import guard
 
 REL_NEW = "new"
@@ -207,6 +208,8 @@ async def arbitrate(
         result = await client.chat(
             messages, temperature=0.0, max_tokens=VERDICT_MAX_TOKENS,
             reasoning_effort="",
+            # D195:一次判决也是一次模型调用 —— 以前只在审计里留了结论、没有 token 账。
+            usage_source=SOURCE_ADJUDICATE,
         )
     except Exception as exc:  # noqa: BLE001 - 裁决失败绝不能把一轮对话带崩
         return FactVerdict(REL_REVIEW, reason="裁决调用失败:" + type(exc).__name__)

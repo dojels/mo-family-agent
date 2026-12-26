@@ -224,9 +224,8 @@ class ScenarioTestCase(MemoryFixture):
             self.store.append("s1", "user/message", {"text": "第 %d 问 %s" % (index, "字" * 700)})
             self.store.append("s1", "assistant/message", {"text": "第 %d 答 %s" % (index, "字" * 700)})
 
-        history = session.conversation_history()
-        full = config.estimate_messages_tokens(history)
-        projection = session._build_projection(history, "", "")
+        full = session._history_tokens()
+        projection = session._build_projection(session.conversation_history(), "", "")
         self.assertTrue(
             projection.needs_compaction,
             "历史上下文 {} 已越过触发线 {},却没置压缩标志".format(
@@ -240,7 +239,7 @@ class ScenarioTestCase(MemoryFixture):
         summary_id = await session.compact_once()
         self.assertIsNotNone(summary_id, "越过触发线后必须能切出一个摘要")
 
-        after_full = config.estimate_messages_tokens(session.conversation_history())
+        after_full = session._history_tokens()
         self.assertLessEqual(
             after_full, expected_keep * 1.5,
             "压缩后应当只剩 20% 上下(实测 {},目标 {})".format(after_full, expected_keep),
@@ -328,7 +327,7 @@ class ScenarioTestCase(MemoryFixture):
         self.assertIn("2026-", json_dumps(summary.anchors)[:0] + summary.start_time)
 
         # 压缩后,原始轮次不再逐条进入投影
-        history_text = " ".join(m["content"] for m in session.conversation_history())
+        history_text = " ".join(m.content for m in session.conversation_history())
         self.assertNotIn("老张牛肉面", history_text, "已压缩区间不该再逐条发送")
 
         # —— 重启 ——
@@ -402,13 +401,15 @@ class ScenarioTestCase(MemoryFixture):
         for line in CHITCHAT:
             await session.respond(line)
         await session.compact_once()
-        before = self.store.all_summaries("s1")[0]
-        self.assertEqual(before.visits, 0)
+        before = self.store.all_summaries("s1")
+        self.assertTrue(all(row.visits == 0 for row in before))
 
         await session.respond("我们刚才聊的餐厅叫什么")
-        after = self.store.all_summaries("s1")[0]
-        self.assertGreater(after.visits, 0, "命中后热度必须升上去")
-        self.assertIsNotNone(after.heat_cache)
+        after = self.store.all_summaries("s1")
+        # ⚠️ 桶可能不止一条(自动压缩/巩固都会产生);判"有桶被命中"，
+        #    不锁死"第一条就是命中的那条"—— 那是在测插入顺序,不是测热度。
+        self.assertGreater(sum(row.visits for row in after), 0, "命中后热度必须升上去")
+        self.assertTrue(any(row.heat_cache is not None for row in after))
 
     async def test_projection_never_exceeds_total_lock(self):
         session = self.new_session()
@@ -435,7 +436,9 @@ class ScenarioTestCase(MemoryFixture):
         self.assertTrue(any(e.data.get("reasoning") for e in stored),
                         "思维链照旧**落库**(它是事实源,只是不回传)")
 
-        history = session.conversation_history()
+        from la.agent.render import render_for_model
+
+        history = render_for_model(session.conversation_history())
         assistant = [m for m in history if m["role"] == "assistant"]
         self.assertTrue(assistant, "得先有一条 assistant 历史")
         self.assertTrue(
@@ -446,7 +449,7 @@ class ScenarioTestCase(MemoryFixture):
         original = config.REPLAY_HISTORY_REASONING
         try:
             config.REPLAY_HISTORY_REASONING = True
-            replay = session.conversation_history()
+            replay = render_for_model(session.conversation_history())
         finally:
             config.REPLAY_HISTORY_REASONING = original
         self.assertTrue(

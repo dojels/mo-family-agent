@@ -65,7 +65,7 @@
   <p class="meta">{{ model.day }} · 共 {{ model["items"]|length }} 道 · 预计 {{ minutes }} 分钟 · 模板 {{ version }}{% if model.generated_at %} · 生成于 {{ model.generated_at }}{% endif %}</p>
 
   {% for it in model.items %}
-  <section class="q" data-unit="{{ it.unit_ids|join(',') }}">
+  <section class="q" data-problem="{{ it.problem_id }}" data-unit="{{ it.unit_ids|join(',') }}">
     <div class="qhd">
       <span class="no">{{ it.index }}</span>
       <span class="subj">{{ it.subject }}</span>
@@ -149,7 +149,7 @@
     var button = ev.target.closest ? ev.target.closest("button") : null;
     if (button && button.dataset && button.dataset.act) {
       var card = button.closest(".q");
-      var key = card.dataset.unit || String([].indexOf.call(cards(), card));
+      var key = card.dataset.problem || card.dataset.unit || String([].indexOf.call(cards(), card));
       var act = button.dataset.act;
       if (act === "show") {
         var box = card.querySelector(".sol");
@@ -172,14 +172,20 @@
     }
   });
   function render() {
-    var ok = 0, no = 0, again = [];
+    var ok = 0, no = 0, again = [], detail = [];
     cards().forEach(function (card, index) {
-      var verdict = results[card.dataset.unit || String(index)];
+      var key = card.dataset.problem || card.dataset.unit || String(index);
+      var verdict = results[key];
       if (verdict === "ok") { ok++; }
       else if (verdict === "no") { no++; again.push(index + 1); }
+      // ⭐ 明细必须是**题号**而不是卷面序号:回执回来时要落回确切的题。
+      //    "未做"也写进来 —— 不写的话,代码分不清"这题忘了"和"这题没做"。
+      detail.push((card.dataset.problem || String(index)) + "="
+        + (verdict === "ok" ? "会了" : (verdict === "no" ? "忘了" : "未做")));
     });
     var lines = ["【错题卷回执】{{ model.day }}", "会了 " + ok + " 道 / 忘了 " + no + " 道"];
     if (again.length) { lines.push("需要再讲的:第 " + again.join("、") + " 题"); }
+    lines.push("明细:" + detail.join(","));
     lines.push("学生:{{ model.who }}");
     document.getElementById("code").value = lines.join("\n");
   }

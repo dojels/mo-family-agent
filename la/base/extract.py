@@ -13,8 +13,12 @@
   xlsx/xlsm                         → **标准库** zipfile + ElementTree(零依赖)
   docx                              → python-docx:段落 + 表格
   pptx                              → python-pptx:逐页标题/正文/表格/备注
-  pdf                               → pypdf 逐页;**先探测文字层**,扫描件如实说读不出
-  图片                              → **不抽取**,提示改用 image_view
+  pdf                               → pypdf 逐页;**没有文字层就用 OCR**(D191)
+  图片                              → **OCR**(D191):照相/截图的文字直接抽出来
+
+⚠️ D191(2026-12-01 用户拍板):没有文字层的 PDF 和图片,**直接调 DeepSeek 官方 OCR**
+   (POST /v1/tools/ocr,1.5 元/1000 页)。**没有开关** —— 代价(文件上传到
+   api.deepseek.com)写在每次的结果里,让人看得见,而不是藏在 .env 里等人想起来。
 
 ⚠️ xlsx 的读取**只有一份实现**(在本文件):账单导入 la/domain/importers/statement.py
    也调这里,而不是各写一遍。
@@ -221,7 +225,8 @@ def _pptx_text(data: bytes) -> str:
     return "\n".join(parts)
 
 
-def _pdf_text(data: bytes) -> tuple[str, str]:
+def _pdf_text(data: bytes) -> tuple[str, str, int]:
+    """(正文, 说明, 总页数)。总页数给 OCR 用:页数太多就先别传,免得白花钱。"""
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(data))
@@ -233,11 +238,12 @@ def _pdf_text(data: bytes) -> tuple[str, str]:
             pages.append("## 第 " + str(index) + " 页\n" + text)
         else:
             empty += 1
+    total = len(reader.pages)
     if not pages:
-        return "", "这份 PDF 没有文字层(多半是扫描件/图片版),抽不出文字"
+        return "", "这份 PDF 没有文字层(多半是扫描件/图片版)", total
     if empty:
-        return "\n\n".join(pages), "有 " + str(empty) + " 页没有文字层(扫描页),这些页读不出内容"
-    return "\n\n".join(pages), ""
+        return "\n\n".join(pages), "有 " + str(empty) + " 页没有文字层(扫描页),这些页读不出内容", total
+    return "\n\n".join(pages), "", total
 
 
 def _guard(kind: str) -> None:
@@ -251,6 +257,84 @@ def _guard(kind: str) -> None:
         ) from exc
 
 
+# -- OCR(D191)------------------------------------------------------------
+def _default_ocr() -> Any:
+    """默认后端 = DeepSeek 官方 OCR。没 key / 离线模式返回 None,调用方如实降级。"""
+    try:
+        from .ocr import build_ocr
+
+        return build_ocr(config.get_settings())
+    except Exception:  # noqa: BLE001 - 配置读坏了也只是"这条 OCR 用不了",不该让读文件崩掉
+        return None
+
+
+def _upload_name(name: str, kind: str) -> str:
+    """上传时给个带扩展名的文件名 —— 官方按**内容**判格式,但文件名空着会很难查日志。"""
+    base = Path(str(name or "")).name
+    suffix = Path(base).suffix
+    fallback = ".pdf" if kind == "pdf" else ".png"
+    if not base:
+        return "scan" + fallback
+    return base if suffix else base + fallback
+
+
+def _ocr_note(result: Any, *, cut: bool, total: int, limit: int) -> str:
+    """OCR 成功时的说明:几页、多少钱、**文件传出去了**。三件事都要说。"""
+    pages = int(getattr(result, "page_count", 0) or 0)
+    hits = int(getattr(result, "hit_pages", 0) or 0)
+    fee = float(getattr(result, "fee", 0.0) or 0.0)
+    bits = [
+        "OCR 识别了 " + str(pages) + " 页(有字 " + str(hits) + " 页)",
+        "约 " + ("%.4f" % fee) + " 元",
+        "文件已上传到 api.deepseek.com",
+    ]
+    truncated = list(getattr(result, "truncated_pages", []) or [])
+    if truncated:
+        shown = "、".join(str(item) for item in truncated[:6])
+        more = "" if len(truncated) <= 6 else " 等 " + str(len(truncated)) + " 页"
+        bits.append("第 " + shown + more + " 页撞到输出上限,那几页文本不完整")
+    note = "(" + ";".join(bits) + ")"
+    if cut:
+        note += cut_note(cut, total, limit)
+    return note
+
+
+def _ocr_extract(
+    data: bytes,
+    *,
+    name: str,
+    kind: str,
+    limit: int,
+    ocr: Any = None,
+    pages: int = 0,
+    why: str = "",
+) -> Extracted | None:
+    """没有文字层 / 是图片 → 调官方 OCR。**绝不抛异常**。
+
+    返回 None = 这条路今天走不通(没配 key / 离线模式),调用方按老规矩说人话;
+    返回 Extracted = 试过了 —— 成没成,note 里都说清楚。
+    """
+    backend = ocr if ocr is not None else _default_ocr()
+    if backend is None:
+        return None
+    prefix = (why + ";") if why else ""
+    if pages and pages > int(config.EXTRACT_OCR_MAX_PAGES):
+        return Extracted(
+            kind=kind,
+            note=prefix + "这份文件 " + str(pages) + " 页,超过一次识别上限("
+            + str(config.EXTRACT_OCR_MAX_PAGES) + " 页);拆开再发,或者告诉我先看哪一段",
+        )
+    try:
+        result = backend.recognize(data, filename=_upload_name(name, kind))
+    except Exception as exc:  # noqa: BLE001 - OCR 失败不该让整轮对话崩掉
+        return Extracted(kind=kind, note=prefix + "OCR 没成:" + str(exc)[:160])
+    text = str(getattr(result, "text", "") or "").strip()
+    if not text:
+        return Extracted(kind=kind, note=prefix + "OCR 跑完了,但认不出字(空白页/照片里的人像?)")
+    text, cut, total = clip_text(text, limit)
+    return Extracted(kind=kind, text=text, note=_ocr_note(result, cut=cut, total=total, limit=limit))
+
+
 def _decode_any(data: bytes) -> str:
     for encoding in ("utf-8", "utf-8-sig", "gbk"):
         try:
@@ -262,8 +346,13 @@ def _decode_any(data: bytes) -> str:
 
 def extract_text(
     data: bytes, *, name: str = "", limit: int = config.EXTRACT_TEXT_LIMIT, mode: str = "summary",
+    ocr: Any = None,
 ) -> Extracted:
-    """把一份文件变成可读文本。**绝不抛异常** —— 失败也要给一句人话。"""
+    """把一份文件变成可读文本。**绝不抛异常** —— 失败也要给一句人话。
+
+    ocr: 注入用的 OCR 后端(测试用)。None = 用默认的 DeepSeek 官方 OCR;
+         离线/没 key 时它会自己降级成 None,老规矩照旧说"读不出"。
+    """
     kind = detect_kind(data)
     suffix = Path(name).suffix.lower() if name else ""
     try:
@@ -284,15 +373,33 @@ def extract_text(
             return Extracted(kind="xlsx", text=text, note=cut_note(cut, total, limit))
         if kind in LIBRARIES:
             _guard(kind)
-            body = _pdf_text(data) if kind == "pdf" else (_docx_text(data) if kind == "docx" else _pptx_text(data))
-            if isinstance(body, tuple):
-                raw, extra = body
+            if kind == "pdf":
+                raw, extra, page_total = _pdf_text(data)
+                if not raw.strip():
+                    # ⭐ D191:没有文字层(扫描件/图片版)→ 调官方 OCR
+                    found = _ocr_extract(
+                        data, name=name, kind="pdf", limit=limit,
+                        ocr=ocr, pages=page_total, why=extra,
+                    )
+                    if found is not None:
+                        return found
+                    if ocr is None:
+                        # 没配 key 时把"OCR 也用不了"一起说清,别让人以为没办法
+                        extra += ";OCR 需要 DEEPSEEK_API_KEY,现在没有"
             else:
-                raw, extra = body, ""
+                raw = _docx_text(data) if kind == "docx" else _pptx_text(data)
+                extra = ""
             text, cut, total = clip_text(raw, limit)
             return Extracted(kind=kind, text=text, note=extra or cut_note(cut, total, limit))
         if kind == "image":
-            return Extracted(kind="image", note="这是图片 —— 请用 image_view 看它(抽取层不处理图片)")
+            # ⭐ D191:图片也走 OCR —— 试卷/账单/发票的**原文**比"描述"有用。
+            found = _ocr_extract(data, name=name, kind="image", limit=limit, ocr=ocr)
+            if found is not None and found.ok:
+                return found
+            hint = "这是图片 —— 抽不出文字,请用 image_view 看它(它能告诉我图里有什么、写了什么)"
+            if found is None:
+                return Extracted(kind="image", note=hint)
+            return Extracted(kind="image", note=found.note + ";" + hint)
         if kind == "audio":
             # ⭐ 说清楚"是音频、读不出文字",而不是让它掉到最后那句"二进制文件"
             #    (2026-10-17:模型把语音说成"文件读不出内容",又在回话里绕了半天,D139)

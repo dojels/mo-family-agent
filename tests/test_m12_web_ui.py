@@ -83,6 +83,33 @@ class TestReceiptCardButtons(unittest.TestCase):
     def test_domain_receipt_still_offers_undo(self) -> None:
         self.assertIn("撤销这次写入", self.client.get("/chat").text)
 
+    def test_history_bubble_shows_time_without_brackets(self) -> None:
+        """⭐ D196:UI 用**记录字段**渲染 <time>,气泡正文里不能出现模型用的方括号。"""
+        from la.memory.store import MemoryStore
+        from la.storage.migrations import MIGRATIONS_MEMORY
+
+        (self.tmp / "archive").mkdir(exist_ok=True)
+        conn = db.connect_memory()
+        db.migrate(conn, MIGRATIONS_MEMORY)
+        store = MemoryStore(conn, archive_dir=self.tmp / "archive")
+        store.append(
+            "member:1", "user/message", {"text": "带时间的消息"},
+            time="2026-12-12T09:00:00+08:00",
+        )
+        store.append(
+            "member:1", "assistant/message", {"text": "收到"},
+            time="2026-12-12T09:00:05+08:00",
+        )
+        conn.commit()
+        conn.close()
+
+        page = self.client.get("/chat").text
+        self.assertIn("带时间的消息", page)
+        self.assertIn('class="msg-time"', page)
+        self.assertIn("2026-12-12 09:00", page)
+        self.assertNotIn("[2026-12-12 09:00]", page,
+                         "方括号只该进模型视图,不该进气泡")
+
     def test_js_uses_the_same_rule_for_streamed_cards(self) -> None:
         """流式那一路是 JS 现拼的卡片 —— 两条路必须同一条规则,否则刷新前后不一致。"""
         script = (BASE_DIR / "la" / "web" / "static" / "app.js").read_text(encoding="utf-8")

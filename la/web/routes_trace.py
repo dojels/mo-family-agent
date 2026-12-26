@@ -93,6 +93,7 @@ def register_trace_routes(
         view.sort_link_failed = "/report?" + query + "&sort=failed"
         view.report_rows = report.rows
         view.report_totals = report.totals
+        view.report_sources = report.sources
         view.range_label = report.range_label
         view.price_note = report.price_note
         view.period_tabs = build_period_tabs(

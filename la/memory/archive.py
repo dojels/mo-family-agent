@@ -20,6 +20,15 @@ from urllib.parse import quote
 
 from .. import config
 
+
+class UnknownEventTypeError(ValueError):
+    """事件类型不在归档白名单里 —— 重试多少次都不会成功。
+
+    单独一个异常类,让发件箱能把它当作**终态失败**标记,而不是每轮重放一条
+    永远不会被接受的事件(线上曾因此积压 48 条、单条重试 180 次)。
+    """
+
+
 # 事件类型 v1(设计深化 §1.2)。surface 决定它是否进入对话投影。
 EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -80,6 +89,30 @@ EVENT_TYPES: frozenset[str] = frozenset(
         # 每轮自动召回的留痕:命中了哪几条。**不进投影**,只给排查用 ——
         # 它绕过了工具管线(无门禁/无预算),不记就查不出"当时为什么没看见"。
         "journal/hint",
+        # ⭐ D196:进行中的区间(开始 / 结束)。surface=False —— 它是**状态**,
+        #    不是聊过的内容;运行时据此渲染"进行中",压缩也不吞它
+        #    (不在 COMPACTION_EVENT_TYPES 里,所以不会被折进摘要)。
+        "interval/open",
+        "interval/close",
+        # ⭐ D201:补齐**历史上已经写进发件箱、却不在白名单**的领域事件。
+        #    这些事件一直被发件箱拒绝,每轮对话重复重试(线上积压 48 条)。
+        #    它们只做审计/检索,不进对话投影 —— 更全的历史,不是更多的 prompt。
+        "calendar.event.created",
+        "calendar.event.updated",
+        "calendar.event.rescheduled",
+        "calendar.event.cancelled",
+        "calendar.event.reverted",
+        "ledger.txn.deleted",
+        "ledger.txn.restored",
+        "ledger.txn.undone",
+        "ledger.txn.corrected.undone",
+        "ledger.refund.unlinked",
+        "ledger.import.undone",
+        "ledger.category.undone",
+        "study.sheet.html",
+        "study.sheet.made",
+        "study.dictation.made",
+        "study.answer.resolved",
     }
 )
 
@@ -128,6 +161,25 @@ SURFACE_DEFAULT: dict[str, bool] = {
     "journal/note": False,
     "journal/folder": False,
     "journal/hint": False,
+    "interval/open": False,
+    "interval/close": False,
+    # D201:历史领域事件补齐;全部不 surface(与 ledger/calendar/study 其它事件同口径)。
+    "calendar.event.created": False,
+    "calendar.event.updated": False,
+    "calendar.event.rescheduled": False,
+    "calendar.event.cancelled": False,
+    "calendar.event.reverted": False,
+    "ledger.txn.deleted": False,
+    "ledger.txn.restored": False,
+    "ledger.txn.undone": False,
+    "ledger.txn.corrected.undone": False,
+    "ledger.refund.unlinked": False,
+    "ledger.import.undone": False,
+    "ledger.category.undone": False,
+    "study.sheet.html": False,
+    "study.sheet.made": False,
+    "study.dictation.made": False,
+    "study.answer.resolved": False,
 }
 
 
@@ -363,7 +415,7 @@ class EventLog:
         time: str | None = None,
     ) -> Event:
         if event_type not in EVENT_TYPES:
-            raise ValueError("未知事件类型: " + event_type)
+            raise UnknownEventTypeError("未知事件类型: " + event_type)
         # 锁的范围必须覆盖「读尾号 + 追加」两步:只锁写会让两个进程读到同一个尾号。
         with _locked_file(self.path):
             event = Event(

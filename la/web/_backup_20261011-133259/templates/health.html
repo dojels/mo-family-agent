@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}健康 · 生活助手{% endblock %}
+{% block body %}
+<h1>健康</h1>
+
+<div class="two">
+  <section class="card">
+    <h2>记体重</h2>
+    <form class="bar" method="post" action="/health/weight"><input type="hidden" name="_idem" value="{{ idem() }}">
+      <input type="number" name="value" step="0.1" min="20" max="300" placeholder="kg" required>
+      <button type="submit">记下</button>
+    </form>
+    <p class="muted">一天称几次都行,按天取平均再进趋势线。</p>
+  </section>
+  <section class="card">
+    <h2>记运动</h2>
+    <form class="bar" method="post" action="/health/workout"><input type="hidden" name="_idem" value="{{ idem() }}">
+      <input type="text" name="activity" placeholder="跑步 / 瑜伽 / 力量训练" required>
+      <input type="number" name="minutes" min="1" max="1440" value="30" required>
+      <button type="submit">记下</button>
+    </form>
+    <p class="muted">运动量用 MET-分钟归一化,可以跨运动类型累加。</p>
+  </section>
+</div>
+
+<section class="card">
+  <h2>体重趋势(最近 {{ days }} 天)</h2>
+  {% if sparkline %}
+  <svg class="spark" viewBox="0 0 100 30" preserveAspectRatio="none">
+    <polyline points="{{ sparkline }}" fill="none" stroke="#3b82f6" stroke-width="0.8"/>
+  </svg>
+  <p>{{ trend.summary }}</p>
+  <p class="muted">⚠️ 曲线是 EWMA 平滑过的,有约 {{ trend.trend_lag_days }} 天滞后 ——
+    刚控制饮食那几天看不出来是正常的。</p>
+  {% else %}
+  <p class="muted">{{ trend.summary }}</p>
+  {% endif %}
+  <p class="muted">原始日体重噪声有 ±1~2kg,而真实变化每周只有 0.5~1kg —— 直接看原图必然误判。</p>
+</section>
+
+<section class="card">
+  <h2>能量收支(最近 7 天)</h2>
+  {% if energy.missing %}
+  <p class="warn">{{ energy.missing }}</p>
+  {% else %}
+  <p class="big">缺口约 {{ energy.deficit_kcal }} 千卡
+    <small>区间 {{ energy.deficit_range[0] }} ~ {{ energy.deficit_range[1] }}</small></p>
+  <table>
+    <tbody>
+      <tr><td>基础代谢 BMR</td><td class="num">约 {{ energy.bmr }} 千卡</td></tr>
+      <tr><td>日常消耗 TDEE({{ energy.activity_label }})</td><td class="num">约 {{ energy.tdee }} 千卡</td></tr>
+      <tr><td>摄入</td><td class="num">约 {{ energy.intake_kcal }} 千卡</td></tr>
+      <tr><td>运动消耗</td><td class="num">约 {{ energy.burn_kcal }} 千卡</td></tr>
+    </tbody>
+  </table>
+  <p class="muted">{{ energy.note }}</p>
+  {% endif %}
+  {% if history.available %}
+  <p class="ok">用你自己的历史反推:TDEE ≈ {{ history.estimated_tdee }} 千卡
+    <small>({{ history.days }} 天数据,比公式准)</small></p>
+  {% else %}
+  <p class="muted">历史反推:{{ history.reason }}</p>
+  {% endif %}
+  <p class="disclaimer">{{ energy.disclaimer }}</p>
+</section>
+
+<section class="card">
+  <h2>最近的运动</h2>
+  {% if workouts %}
+  <table>
+    <thead><tr><th>时间</th><th>项目</th><th class="num">分钟</th></tr></thead>
+    <tbody>
+    {% for w in workouts %}
+      <tr><td>{{ w.ts[:16] }}</td><td>{{ w.kind }}</td><td class="num">{{ w.duration_min }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">还没有运动记录。</p>
+  {% endif %}
+</section>
+{% endblock %}

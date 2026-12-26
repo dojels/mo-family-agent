@@ -21,7 +21,9 @@ import re
 from dataclasses import dataclass
 from typing import Sequence
 
+from ..base import clock
 from ..config import Settings, estimate_tokens
+from ..llm.usage_ledger import SOURCE_SUMMARY
 from .anchors import extract_anchors
 from .archive import Event
 
@@ -52,7 +54,9 @@ SUMMARY_SYSTEM_PROMPT = """你是记忆压缩器。把一段对话事件压缩�
 3. 空的分节写 (none),不要省略分节;
 4. 锚点只列最关键的日期/金额/人名/项目名,最多 20 个,不要罗列所有候选;
 5. 总长度控制在 1200 字以内;压缩后的内容必须**明显短于**原文;
-6. 只写出现过的信息,不要推测、不要补充背景。"""
+6. 只写出现过的信息,不要推测、不要补充背景;
+7. 原文里每条前面的 [YYYY-MM-DD HH:MM] 是事件时刻;事项/待办里的关键时间
+   (开始、结束、截止)要写具体日期或时刻,不要只写"后来/之前"。"""
 
 
 @dataclass
@@ -117,15 +121,21 @@ def validate_summary(text: str, source_text: str) -> tuple[bool, tuple[str, ...]
 
 
 def render_events(events: Sequence[Event]) -> str:
-    """把事件渲染成给压缩器看的文本。"""
+    """把事件渲染成给压缩器看的文本。
+
+    ⭐ D196:每条带**事件时间**。摘要是压缩后的记忆,没有时间就只剩"某段时间里
+       好像聊过什么";精确时长仍以档案查询为准,这里保证摘要里能留下关键锚点。
+    """
     lines: list[str] = []
     for event in events:
+        stamp = clock.display_time(event.time)
+        prefix = "[" + stamp + "] " if stamp else ""
         if event.type == "user/message":
-            lines.append("[用户] " + str(event.data.get("text") or ""))
+            lines.append("[用户] " + prefix + str(event.data.get("text") or ""))
         elif event.type == "assistant/message":
-            lines.append("[助手] " + str(event.data.get("text") or ""))
+            lines.append("[助手] " + prefix + str(event.data.get("text") or ""))
         elif event.type == "memory/note":
-            lines.append("[记忆标记] " + str(event.data.get("content") or ""))
+            lines.append("[记忆标记] " + prefix + str(event.data.get("content") or ""))
         else:
             continue
     return "\n".join(lines) if lines else "(无对话内容)"
@@ -301,6 +311,9 @@ class LLMSummarizer:
                 # (与事实准入裁决同一条教训,D170)。
                 reasoning_effort="",
                 max_tokens=800,
+                # D195:压缩摘要同样是花钱的模型调用,以前只在 compaction/summary 里
+                # 留了结论、没有 token 账;现在按"记忆摘要"单列。
+                usage_source=SOURCE_SUMMARY,
             )
             text = normalize_summary(result.text)
             if getattr(result, "truncated", False):

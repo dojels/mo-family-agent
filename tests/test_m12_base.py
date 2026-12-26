@@ -23,6 +23,7 @@ from pathlib import Path
 from la import config
 from la.base.phases import PHASE_ANSWER, CircuitBreaker
 from la.base import extract, files, images, sniff
+from la.base.ocr import DeepSeekOCR, OcrError, OcrPage, OcrResult, build_ocr
 from la.base.files import BaseToolError
 from la.base.tools import build_base_tools
 from la.domain.artifacts import ArtifactError, ArtifactStore
@@ -127,6 +128,66 @@ def make_minimal_docx() -> bytes:
     return buffer.getvalue()
 
 
+def make_blank_pdf(pages: int = 1) -> bytes:
+    """造一份**没有文字层**的 PDF(相当于扫描件):每页空白。"""
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=200, height=200)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def make_text_pdf(text: str = "Hello PDF 123") -> bytes:
+    """手工拼一份**有文字层**的最小 PDF(不引 reportlab)。
+
+    ⚠️ 刻意手搓:测的是"有文字层就不该去调 OCR",造 PDF 的工具越少越好。
+    """
+    content = ("BT /F1 20 Tf 30 150 Td (" + text + ") Tj ET").encode("ascii")
+    objects = [
+        b"<</Type/Catalog/Pages 2 0 R>>",
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R"
+        b"/Resources<</Font<</F1 5 0 R>>>>>>",
+        b"<</Length " + str(len(content)).encode() + b">>\nstream\n" + content + b"\nendstream",
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for index, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += str(index).encode() + b" 0 obj\n" + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 " + str(len(objects) + 1).encode() + b"\n0000000000 65535 f \n"
+    for offset in offsets:
+        out += ("%010d 00000 n \n" % offset).encode()
+    out += (b"trailer\n<</Size " + str(len(objects) + 1).encode()
+            + b"/Root 1 0 R>>\nstartxref\n" + str(xref).encode() + b"\n%%EOF\n")
+    return bytes(out)
+
+
+class FakeOcr:
+    """假 OCR:按给定的逐页文本回答,并记下被上传的文件名(测试用,不打真网)。"""
+
+    def __init__(self, pages: list[str] | None = None, *, error: str = "",
+                 truncated: tuple[int, ...] = ()) -> None:
+        self.pages = list(pages) if pages is not None else ["收据 金额 12.5 元"]
+        self.error = error
+        self.truncated = truncated
+        self.filenames: list[str] = []
+
+    def recognize(self, data: bytes, *, filename: str = ""):  # noqa: ANN001
+        self.filenames.append(filename or "")
+        if self.error:
+            raise OcrError(self.error)
+        return OcrResult(pages=tuple(
+            OcrPage(index=index, text=text, truncated=index in self.truncated)
+            for index, text in enumerate(self.pages)
+        ))
+
+
 class FakeVision:
     """假视觉模型:只回一句话,并记下它收到的消息。"""
 
@@ -227,7 +288,8 @@ class TestExtract(unittest.TestCase):
         self.assertIn("周一 | 12.5", result.text)
 
     def test_image_and_binary_never_throw(self) -> None:
-        image = extract.extract_text(PNG_1PX, name="a.png")
+        # ⭐ D191:图片先走 OCR;这里给一个"认不出字"的假 OCR —— 断言的是**降级不抛异常**。
+        image = extract.extract_text(PNG_1PX, name="a.png", ocr=FakeOcr([""]))
         self.assertFalse(image.ok)
         self.assertIn("image_view", image.note)
         blob = extract.extract_text(b"\x00\x01\x02\xff", name="a.bin")
@@ -255,6 +317,155 @@ class TestExtract(unittest.TestCase):
         result = extract.extract_text(("长" * 100 + "\n") .encode("utf-8") * 50, name="a.txt", limit=100)
         self.assertTrue(result.ok)
         self.assertIn("已截断", result.note)
+
+
+class TestOcrExtraction(unittest.TestCase):
+    """D191:没有文字层的 PDF / 图片 → 官方 OCR。
+
+    这一组钉住四件事:
+      1. 扫描件与图片确实走 OCR,而且结果里**说清了几页、多少钱、文件传出去了**;
+      2. 有文字层的 PDF **不去调** OCR(白花钱);
+      3. OCR 失败时如实说原因,不许抛异常;
+      4. 页数太多就先别传(传了也是 180 秒超时)。
+    """
+
+    def test_scanned_pdf_goes_through_ocr(self) -> None:
+        fake = FakeOcr(["第一页:合同第三条", "第二页:签字页"])
+        result = extract.extract_text(make_blank_pdf(2), name="合同.pdf", ocr=fake)
+        self.assertTrue(result.ok, result.note)
+        self.assertIn("第一页:合同第三条", result.text)
+        self.assertIn("## 第 1 页", result.text)
+        self.assertEqual(len(fake.filenames), 1)
+        self.assertTrue(fake.filenames[0].endswith(".pdf"))
+        # 三件事必须写在结果里:几页 / 多少钱 / 传出去了
+        self.assertIn("OCR 识别了 2 页", result.note)
+        self.assertIn("0.0030 元", result.note)
+        self.assertIn("api.deepseek.com", result.note)
+
+    def test_pdf_with_text_layer_never_calls_ocr(self) -> None:
+        fake = FakeOcr(["不该被调用"])
+        result = extract.extract_text(make_text_pdf("Hello PDF 123"), name="a.pdf", ocr=fake)
+        self.assertTrue(result.ok, result.note)
+        self.assertIn("Hello PDF 123", result.text)
+        self.assertEqual(fake.filenames, [], "有文字层就不该上传 —— 那是白花钱")
+
+    def test_image_text_comes_from_ocr(self) -> None:
+        fake = FakeOcr(["发票号码 00123 金额 88.00"])
+        result = extract.extract_text(PNG_1PX, name="发票.png", ocr=fake)
+        self.assertTrue(result.ok, result.note)
+        self.assertIn("00123", result.text)
+        self.assertIn("api.deepseek.com", result.note)
+        self.assertTrue(fake.filenames[0].endswith(".png"))
+
+    def test_image_without_text_falls_back_to_image_view(self) -> None:
+        result = extract.extract_text(PNG_1PX, name="a.png", ocr=FakeOcr([""]))
+        self.assertFalse(result.ok)
+        self.assertIn("认不出字", result.note)
+        self.assertIn("image_view", result.note)
+
+    def test_ocr_failure_is_disclosed_not_raised(self) -> None:
+        result = extract.extract_text(PNG_1PX, name="a.png", ocr=FakeOcr(error="余额不足,先充值(402)"))
+        self.assertFalse(result.ok)
+        self.assertIn("OCR 没成", result.note)
+        self.assertIn("余额不足", result.note)
+
+    def test_no_backend_keeps_the_honest_old_answer(self) -> None:
+        """没配 key / 离线模式:PDF 那边要连带说明"OCR 也用不了",图片那边回落 image_view。"""
+        from unittest import mock
+
+        with mock.patch.object(extract, "_default_ocr", return_value=None):
+            pdf = extract.extract_text(make_blank_pdf(1), name="扫描件.pdf")
+            image = extract.extract_text(PNG_1PX, name="a.png")
+        self.assertFalse(pdf.ok)
+        self.assertIn("没有文字层", pdf.note)
+        self.assertIn("DEEPSEEK_API_KEY", pdf.note)
+        self.assertFalse(image.ok)
+        self.assertIn("image_view", image.note)
+
+    def test_too_many_pages_is_refused_before_upload(self) -> None:
+        fake = FakeOcr(["不该被调用"])
+        result = extract.extract_text(
+            make_blank_pdf(config.EXTRACT_OCR_MAX_PAGES + 1), name="厚书.pdf", ocr=fake,
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("超过一次识别上限", result.note)
+        self.assertEqual(fake.filenames, [], "页数超了就别传 —— 传了也是 180 秒超时")
+
+    def test_truncated_page_is_disclosed(self) -> None:
+        fake = FakeOcr(["只有半页", "完整的一页"], truncated=(0,))
+        result = extract.extract_text(make_blank_pdf(2), name="a.pdf", ocr=fake)
+        self.assertTrue(result.ok)
+        self.assertIn("不完整", result.note)
+
+
+class TestOcrClient(unittest.TestCase):
+    """官方 OCR 客户端:请求形状、错误翻译、装配条件。**不打真网**。"""
+
+    def _client(self, poster):
+        return DeepSeekOCR(api_key="sk-test", base_url="https://api.example.com", poster=poster)
+
+    def test_multipart_request_and_page_parsing(self) -> None:
+        seen: dict = {}
+
+        def poster(url, *, headers, data, files, timeout_s):
+            seen.update(url=url, headers=headers, data=data, files=files, timeout_s=timeout_s)
+            return 200, {
+                "page_count": 2,
+                "pages": [
+                    {"index": 0, "text": "甲", "finish_reason": "stop"},
+                    {"index": 1, "text": "乙", "finish_reason": "length"},
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            }, ""
+
+        result = self._client(poster).recognize(PNG_1PX, filename="发票.png")
+        self.assertEqual(seen["url"], "https://api.example.com/v1/tools/ocr")
+        self.assertEqual(seen["headers"]["Authorization"], "Bearer sk-test")
+        self.assertEqual(seen["data"], {"purpose": "text_recognition"})
+        self.assertEqual(seen["files"]["file"][0], "发票.png")
+        self.assertEqual(seen["files"]["file"][1], PNG_1PX)
+        self.assertEqual(result.page_count, 2)
+        self.assertEqual(result.text, "## 第 1 页\n甲\n\n## 第 2 页\n乙")
+        self.assertEqual(result.truncated_pages, [2])
+        self.assertAlmostEqual(result.fee, 0.003)
+
+    def test_http_error_is_translated(self) -> None:
+        with self.assertRaises(OcrError) as caught:
+            self._client(lambda *a, **k: (402, {"error": {"message": ""}}, "")).recognize(b"x")
+        self.assertIn("余额不足", str(caught.exception))
+
+    def test_200_with_error_body_is_translated(self) -> None:
+        body = {"error": {"message": "The file is password-protected and cannot be processed."}}
+        with self.assertRaises(OcrError) as caught:
+            self._client(lambda *a, **k: (200, body, "")).recognize(b"x")
+        self.assertIn("打开密码", str(caught.exception))
+
+    def test_oversize_file_is_refused_before_upload(self) -> None:
+        called = {"n": 0}
+
+        def poster(*args, **kwargs):
+            called["n"] += 1
+            return 200, {}, ""
+
+        original = config.EXTRACT_OCR_MAX_BYTES
+        try:
+            config.EXTRACT_OCR_MAX_BYTES = 4
+            with self.assertRaises(OcrError) as caught:
+                self._client(poster).recognize(b"12345")
+        finally:
+            config.EXTRACT_OCR_MAX_BYTES = original
+        self.assertIn("文件太大", str(caught.exception))
+        self.assertEqual(called["n"], 0, "太大就不该上传")
+
+    def test_offline_or_keyless_means_no_backend(self) -> None:
+        from la.config import Settings
+
+        self.assertIsNone(build_ocr(Settings(provider="fake", api_key="sk-x")))
+        self.assertIsNone(build_ocr(Settings(provider="deepseek", api_key="")))
+        backend = build_ocr(Settings(provider="deepseek", api_key="sk-x",
+                                     base_url="https://api.deepseek.com"))
+        self.assertIsNotNone(backend)
+        self.assertEqual(backend.base_url, "https://api.deepseek.com")
 
 
 # ==========================================================================
@@ -425,6 +636,8 @@ class TestBaseTools(unittest.TestCase):
         self.media = MediaStore(self.conn, root=self.root / "media")
         self.materials = MaterialService(self.conn, media=self.media)
         self.vision = FakeVision()
+        # ⭐ D191:OCR 也是在**装配时注入**的 —— 测试绝不打真网(那是真花钱)。
+        self.ocr = FakeOcr()
         self.tools = build_base_tools(
             materials=self.materials,
             artifacts=self.artifacts,
@@ -433,6 +646,7 @@ class TestBaseTools(unittest.TestCase):
             vision_factory=lambda: self.vision,
             vision_model="deepseek-flash",
             session_id="test-session",
+            ocr=self.ocr,
         )
         self.registry = ToolRegistry()
         self.registry.register_all(self.tools)
@@ -464,6 +678,34 @@ class TestBaseTools(unittest.TestCase):
         self.assertIn("1| 第一行", result.data)
         self.assertIn("End of file - total 2 lines", result.data)
 
+    # -- D193:长文档分段读 + 抽取只做一次 --------------------------------
+    def test_long_material_can_be_paged_with_offset(self) -> None:
+        """⭐ 回归:material_id 以前完全忽略 offset,每次从头抽 —— "翻不过去"。"""
+        text = "\n".join("第" + str(i) + "行:" + "内容" * 40 for i in range(600))
+        material, _ = self.materials.ingest_bytes(
+            text.encode("utf-8"), channel="local", external_id="p:long",
+            original_name="长文.txt",
+        )
+        first = self.call("file", {"material_id": material.id})
+        self.assertTrue(first.ok, first.message)
+        self.assertIn("Use offset=", first.data, "长文档必须给续读页码")
+        self.assertIn("第0行", first.data)
+        next_offset = int(first.data.rsplit("Use offset=", 1)[1].split(" ")[0])
+        self.assertGreater(next_offset, 1)
+        second = self.call("file", {"material_id": material.id, "offset": next_offset})
+        self.assertTrue(second.ok, second.message)
+        self.assertNotIn("第0行", second.data, "翻页后不该又从第一行开始")
+        self.assertIn("第" + str(next_offset) + "行", second.data)
+
+    def test_extraction_happens_once_per_file(self) -> None:
+        """翻页不能重复 OCR —— 第二次读同一份文件走缓存。"""
+        material, _ = self.materials.ingest_bytes(
+            PNG_1PX, channel="local", external_id="p:ocr", original_name="发票.png",
+        )
+        self.call("file", {"material_id": material.id})
+        self.call("file", {"material_id": material.id, "offset": 2})
+        self.assertEqual(len(self.ocr.filenames), 1, "第二次读同一份文件不该再上传 OCR")
+
     def test_file_read_on_directory_lists_it(self) -> None:
         self._write("docs/a.md", "x")
         result = self.call("file", {"path": str(self.root / "docs")})
@@ -494,7 +736,19 @@ class TestBaseTools(unittest.TestCase):
         self.assertIn("周报标题", result.data)
         self.assertIn(config.EXTERNAL_CONTENT_NOTICE, result.data)
 
-    def test_file_read_image_points_at_image_view(self) -> None:
+    def test_file_read_image_returns_ocr_text(self) -> None:
+        """D191:读图片先拿**原文**(OCR),而不是一句"这是图片"。"""
+        path = self.root / "发票.png"
+        path.write_bytes(PNG_1PX)
+        result = self.call("file", {"path": str(path)})
+        self.assertTrue(result.ok, result.message)
+        self.assertIn("收据 金额 12.5 元", result.data)
+        self.assertIn("api.deepseek.com", result.data)
+        self.assertEqual(self.ocr.filenames[-1], "发票.png")
+
+    def test_file_read_image_without_text_points_at_image_view(self) -> None:
+        """OCR 认不出字时,仍然指回 image_view —— 别让人以为这条路断了。"""
+        self.ocr.pages = [""]
         path = self.root / "a.png"
         path.write_bytes(PNG_1PX)
         result = self.call("file", {"path": str(path)})
@@ -504,9 +758,7 @@ class TestBaseTools(unittest.TestCase):
     def test_file_list_shows_project_root_by_default(self) -> None:
         result = self.call("file", {"path": str(self.root), "action": "list"})
         self.assertTrue(result.ok)
-        # ⚠️ Windows 的 TEMP 可能是 8.3 短名(CI 上是 RUNNER~1),而工具会把路径
-        #    解析成真实长名 —— 两边都规范化再比,否则这条在 CI 上必红。
-        self.assertIn(os.path.realpath(str(self.root)), result.data)
+        self.assertIn(str(self.root), result.data)
 
     def test_image_view_uses_vision_model(self) -> None:
         path = self.root / "receipt.png"

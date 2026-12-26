@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -27,8 +28,15 @@ from ..base.phases import CATEGORY_TASK
 from ..llm.vision import describe_image
 from ..ops.paths import DEFAULT_POLICY, PathNotAllowed
 from ..tools.registry import RISK_LOW, ToolSpec
-from .extract import Extracted, extract_text
-from .files import BaseToolError, human_size, list_directory, read_text_window, render_read
+from .extract_cache import cached_extract
+from .files import (
+    BaseToolError,
+    decode_text,
+    human_size,
+    list_directory,
+    render_read,
+    window_text,
+)
 from .html_page import build_html_tools
 from .images import IMAGE_MEDIA_TYPES, check_image, image_dimensions
 from .sniff import detect_kind, kind_label
@@ -44,8 +52,12 @@ EXTERNAL_NOTICE = config.EXTERNAL_CONTENT_NOTICE
 FILE_READ_DESC = (
     "读一个文件的内容(action=read)。文本文件直接读(带行号);docx/xlsx/pptx/pdf 自动抽成文本;"
     "csv/xlsx 默认只给「形状 + 表头 + 前 20 行」。"
-    "图片读不出文字 —— 图片请用 image_view。"
+    "**扫描件 PDF 与图片会自动过 OCR 抽出原文**(会花一点钱、文件会上传,结果里会写明);"
+    "要「图里是什么/画了什么」这种描述,再用 image_view。"
     "素材(聊天里发来的附件)用 material_id 读。"
+    "⭐ 长文档要**分段读**:每次给一段(几千字)并在结尾写「Showing lines A-B of N. "
+    "Use offset=C」—— 接着传 offset=C 读下一段就行。offset 对文本、docx、pdf 都生效,"
+    "而且抽取只做一次(翻页不重复 OCR)。"
 )
 FILE_LIST_DESC = (
     "看一个目录里有什么(action=list;目录在前、文件在后,带大小)。"
@@ -89,7 +101,7 @@ def _spec(
     budget: int = 800,
     timeout_ms: int = 8000,
     writes: bool = False,
-    blocking: bool = False,
+    blocking: bool = False, offload: bool = False,
 ) -> ToolSpec:
     return ToolSpec(
         name=name,
@@ -102,7 +114,7 @@ def _spec(
         required=required,
         category=CATEGORY_TASK,
         writes=writes,
-        blocking=blocking,
+        blocking=blocking, offload=offload,
         params=params or {"type": "object", "properties": {}, "additionalProperties": False},
     )
 
@@ -148,6 +160,7 @@ def build_base_tools(
     vision_model: str = "",
     actor: str = "agent",
     session_id: str | None = None,
+    ocr: Any = None,
 ) -> list[ToolSpec]:
     """装配基础工具。依赖**按需注入**:没有素材层就没有素材工具,没有视觉模型就如实报错。"""
 
@@ -177,27 +190,64 @@ def build_base_tools(
 
     # -- 读 ---------------------------------------------------------------
     async def file_read(params: dict[str, Any]) -> str:
+        """读文件或素材的一份**窗口**(D193)。
+
+        ⭐ 三条一起改的(D193):
+          1. **offset 对所有来源生效** —— 以前只对"path= 纯文本",material_id 一律从头抽,
+             所以模型"往后翻"永远翻不动;
+          2. 抽取只做一次(缓存起来),翻页只是按行切文本 —— OCR 不重复花钱;
+          3. 每次最多给 READ_MAX_CHARS 字符 + 页脚,窗口一定装得进工具结果预算。
+        """
         offset = max(_as_int(params.get("offset"), 1), 1)
-        limit = min(max(_as_int(params.get("limit"), config.READ_MAX_LINES), 1), config.READ_MAX_LINES)
+        limit = min(
+            max(_as_int(params.get("limit"), config.READ_MAX_LINES), 1),
+            config.READ_MAX_LINES,
+            config.READ_MAX_LINES_PER_CALL,
+        )
         raw_id = params.get("material_id")
         path_text = str(params.get("path") or "").strip()
-        if raw_id not in (None, "") or not path_text:
-            data, display, name = _load_target(params)
-            extracted = extract_text(data, name=name)
-            return _render_extracted(display, name, extracted, len(data))
-        resolved = _resolve(path_text)
-        if resolved.is_dir():
-            rows, total, hidden = list_directory(resolved, limit=config.LIST_MAX_ITEMS)
-            return _render_listing(str(resolved), rows, total, hidden)
-        data = resolved.read_bytes()
+        if raw_id in (None, "") and path_text:
+            resolved = _resolve(path_text)
+            if resolved.is_dir():
+                rows, total, hidden = list_directory(resolved, limit=config.LIST_MAX_ITEMS)
+                return _render_listing(str(resolved), rows, total, hidden)
+            # ⚠️ 大文件先拦:32MB 以上直接拒绝(D193 换成分段读以后,这条检查更要留着 ——
+            #    以前它在 read_text_window 里,现在路径走 _load_target 会整份读进内存)。
+            try:
+                size = resolved.stat().st_size
+            except OSError as exc:
+                raise BaseToolError("读不到这个文件:" + str(exc)) from exc
+            if size > config.READ_MAX_FILE_BYTES:
+                raise BaseToolError(
+                    "文件太大(" + str(size // (1 << 20)) + "MB,上限 "
+                    + str(config.READ_MAX_FILE_BYTES // (1 << 20))
+                    + "MB);先确认是不是要读这个文件"
+                )
+        data, display, name = _load_target(params)
         kind = detect_kind(data)
         if kind == "text":
-            return render_read(read_text_window(resolved, offset=offset, limit=limit))
-        if kind == "image":
-            return ("这是图片:" + str(resolved) + " —— 抽不出文字,请用 image_view 看它"
-                    "(它能告诉我图里有什么、写了什么)")
-        extracted = extract_text(data, name=resolved.name)
-        return _render_extracted(str(resolved), resolved.name, extracted, len(data))
+            text, encoding = decode_text(data)
+            return render_read(window_text(
+                text, offset=offset, limit=limit, display_path=display, encoding=encoding,
+            ))
+        # ⭐ D191:PDF/图片先抽**原文**(扫描件走 OCR);D193:抽完缓存,翻页读缓存。
+        # ⚠️ 抽取可能走 OCR(几秒到几十秒的远端调用),必须丢进线程:
+        #    在事件循环里等它,整个网页端/桥接就冻住了(D105 同一条纪律)。
+        extracted, _cached = await asyncio.to_thread(
+            cached_extract, data, name=name, ocr=ocr
+        )
+        if not extracted.ok:
+            head = ("文件:" + display + "(" + kind_label(extracted.kind) + ","
+                    + human_size(len(data)) + ")")
+            return head + "\n" + (extracted.note or "读不出内容")
+        return render_read(window_text(
+            extracted.text,
+            offset=offset,
+            limit=limit,
+            display_path=display,
+            extra_notes=(extracted.note,) if extracted.note else (),
+            external=True,
+        ))
 
     # -- 找 ---------------------------------------------------------------
     async def file_list(params: dict[str, Any]) -> str:
@@ -275,7 +325,8 @@ def build_base_tools(
                 + " · " + str(material.created_at)
             )
         lines.append(
-            "要看内容:文字/表格用 file(action=read, material_id=…),图片用 image_view(material_id=…);"
+            "要看内容:文字/表格/图片里的字都用 file(action=read, material_id=…)"
+            "(图片与扫描件会走 OCR);要看图里画了什么用 image_view(material_id=…);"
             "语音是音频,读不出文字(转写要在发消息那边做)"
         )
         return "\n".join(lines)
@@ -475,13 +526,17 @@ def build_base_tools(
                         "description": "read=读内容(默认);list=看目录。留空按参数自动判断"},
                 path=_string("路径(与 material_id 二选一):文件读内容,目录列清单;留空 = 项目根目录"),
                 material_id=_int("素材编号:聊天里发来的附件的编号", minimum=0),
-                offset=_int("从第几行开始读(默认 1)"),
+                offset=_int("从第几行开始读(默认 1);读长文档时用返回的 footer 里那个数接着来"),
                 limit=_int("最多几条:读行数(默认 2000)或列目录条数(默认 200)",
                            maximum=config.READ_MAX_LINES),
                 pattern=_string("action=list 时按文件名过滤,如 *.md(不筛目录)"),
                 recursive={"type": "boolean", "description": "action=list 时是否往下递归(最多 3 层)"},
             ),
-            budget=1500, timeout_ms=10000, blocking=True,
+            # ⚠️ 120 秒:PDF/图片抽取可能等 OCR(官方从上传算起上限 180 秒)。
+            #    以前是 10 秒 —— 那个值对 OCR 等于"每次都被掐断"。
+            # ⭐ D193:3000 tokens(≈12,000 字符)—— 一页 9,000 字 + 页脚要装得下,
+            #    否则页脚被工具预算剪掉,模型又不知道该从哪儿接着读。
+            budget=3000, timeout_ms=config.FILE_TOOL_TIMEOUT_MS, blocking=True, offload=True,
         ),
         _spec(
             "image_view", IMAGE_VIEW_DESC, image_view,
@@ -521,7 +576,7 @@ def build_base_tools(
             required=("content",),
             # ⚠️ blocking:docx/xlsx 渲染是**同步**的(实测 218KB docx = 1.97s),
             #    8s 这个数到点也抢不动它 —— 标出来,超了就记 tool_over_budget(D105)。
-            budget=400, timeout_ms=8000, writes=True, blocking=True,
+            budget=400, timeout_ms=8000, writes=True, blocking=True, offload=True,
         ),
         # ⭐ M13 网页能力:html_page 的工具合同在 base/html_page.py 里(那里是它的**唯一实现**),
         #    这里只负责挂上去 —— 注册表是"工具是唯一执行入口"的那张表,别处不许再注册一遍。
@@ -764,17 +819,6 @@ def _kind_of(material: Any) -> str:
     """素材的 kind 直接映射到类型标签(image → 图片)。"""
     kind = str(getattr(material, "kind", "") or "")
     return "image" if kind == "image" else kind
-
-
-def _render_extracted(display: str, name: str, extracted: Extracted, size: int) -> str:
-    """把抽取结果渲染成给模型的信封。**读不出来时说清为什么**,不留空白。"""
-    head = "文件:" + display + "(" + kind_label(extracted.kind) + "," + human_size(size) + ")"
-    if not extracted.ok:
-        return head + "\n" + (extracted.note or "读不出内容")
-    body = EXTERNAL_NOTICE + "\n" + head + "\n" + extracted.text
-    if extracted.note:
-        body += "\n⚠️ " + extracted.note
-    return body
 
 
 def _render_listing(display: str, rows: list[str], total: int, hidden: int) -> str:

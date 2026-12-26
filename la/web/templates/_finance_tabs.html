@@ -1,0 +1,7 @@
+<nav class="segmented tabs finance-tabs" aria-label="经济数据子页">
+  <a class="{{ 'on' if tab == 'positions' else '' }}" href="/finance"{% if tab == 'positions' %} aria-current="page"{% endif %}>我的持仓</a>
+  <a class="{{ 'on' if tab == 'watchlist' else '' }}" href="/finance/watchlist"{% if tab == 'watchlist' %} aria-current="page"{% endif %}>自选跟踪</a>
+  <a class="{{ 'on' if tab == 'tracking' else '' }}" href="/finance/tracking"{% if tab == 'tracking' %} aria-current="page"{% endif %}>数据追踪</a>
+  <a class="{{ 'on' if tab == 'income' else '' }}" href="/finance/income"{% if tab == 'income' %} aria-current="page"{% endif %}>投资收入</a>
+  <a class="{{ 'on' if tab == 'diagnostics' else '' }}" href="/finance/diagnostics"{% if tab == 'diagnostics' %} aria-current="page"{% endif %}>数据底账</a>
+</nav>

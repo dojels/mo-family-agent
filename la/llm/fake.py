@@ -20,6 +20,11 @@ from .client import ChatResult, ToolCall, Usage
 PROMPT_MARKER = "【事实准入裁决】"
 
 _QUESTION_HINTS = ("什么", "谁", "哪", "多少", "吗", "?", "？", "几")
+#: D196:模型视图给 user 消息加了 [YYYY-MM-DD HH:MM] 前缀。假客户端模拟的是
+#: "模型读懂后回话",不应该把系统元数据原样复述回历史 —— 否则摘要/检索里会
+#: 塞满时间前缀,测试也会把"假客户端回声"当成模型行为。调用记录(calls)里仍有前缀,
+#: 想验"模型看到了什么"看那里。
+_TIME_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] ")
 
 _EXISTING_RE = re.compile(r"^#(\d+) \[([^\]]+)\] (.+)$", re.M)
 _CANDIDATE_RE = re.compile(r"待审候选:\n(.+?)(?:\n\n|$)", re.S)
@@ -72,6 +77,9 @@ class FakeClient:
     reasoning_script: list[str] = field(default_factory=list)
     calls: list[list[dict[str, Any]]] = field(default_factory=list)
     tool_catalogs: list[list[dict[str, Any]]] = field(default_factory=list)
+    #: D195:与真客户端同一个钩子。挂上之后,显式给了 usage_source 的调用也会落一条账
+    #: —— 这样"看图/摘要有没有记账"在离线测试里同样能验到,不用连真 API。
+    usage_sink: Callable[[Usage, dict[str, Any]], None] | None = None
 
     async def chat(
         self,
@@ -84,6 +92,8 @@ class FakeClient:
         model: str | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
         reasoning_effort: str | None = None,  # noqa: ARG002 - 假客户端不看思考档位
+        usage_source: str | None = None,
+        usage_meta: dict[str, Any] | None = None,
     ) -> ChatResult:
         snapshot = [dict(message) for message in messages]
         self.calls.append(snapshot)
@@ -104,7 +114,7 @@ class FakeClient:
 
         if self.tool_script:
             calls = self.tool_script.pop(0)
-            return ChatResult(
+            result = ChatResult(
                 text="",
                 reasoning=thought,
                 model=self.model,
@@ -112,6 +122,8 @@ class FakeClient:
                 usage=usage,
                 tool_calls=list(calls),
             )
+            self._report_usage(result, usage_source, usage_meta)
+            return result
 
         text = self.scripted.pop(0) if self.scripted else self._compose(snapshot)
         if on_delta is not None:
@@ -119,10 +131,34 @@ class FakeClient:
                 on_delta(character)
         usage.completion_tokens = len(text) // 4 + 4
         usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
-        return ChatResult(
+        result = ChatResult(
             text=text, reasoning=thought, model=self.model,
             finish_reason="stop", usage=usage,
         )
+        self._report_usage(result, usage_source, usage_meta)
+        return result
+
+    def _report_usage(
+        self,
+        result: ChatResult,
+        source: str | None,
+        meta: dict[str, Any] | None,
+    ) -> None:
+        """与真客户端同一条规则:只有显式给了 usage_source 才落账。"""
+        sink = self.usage_sink
+        if sink is None or source is None:
+            return
+        payload: dict[str, Any] = {
+            "source": source,
+            "model": result.model,
+            "finish_reason": result.finish_reason,
+        }
+        if meta:
+            payload.update(meta)
+        try:
+            sink(result.usage, payload)
+        except Exception:  # noqa: BLE001 - 记账失败不影响这次调用
+            pass
 
     def _compose(self, messages: Sequence[dict[str, Any]]) -> str:
         system = "\n".join(
@@ -133,6 +169,9 @@ class FakeClient:
             if message.get("role") == "user":
                 user = str(message.get("content") or "")
                 break
+
+        # 复述用户话之前先去掉系统时间前缀(见 _TIME_PREFIX_RE)。
+        user = _TIME_PREFIX_RE.sub("", user)
 
         # 事实准入裁决:离线也要走**同一条**链路,否则 fake 模式下测的是另一套代码。
         # 判决由确定性规则给出(完全相同 -> duplicate;一个是另一个的子串 -> refines)。

@@ -197,7 +197,7 @@ SEGMENT_RULES: tuple[SegmentRule, ...] = (
         name="运行时上下文",
         budget=config.BUDGET_RUNTIME,
         source="代码:prompts.build_runtime_context() —— 当前时间、时区、会话、本轮序号、"
-               "对话入口(手机微信 / 电脑网页 / 终端)、上次活动时间",
+               "对话入口(手机微信 / 电脑网页 / 终端)、距上一条用户消息、进行中的区间",
         clipping="超出即从尾部截断",
         note="⭐ D122 起它**不再拼在系统提示里**,而是排在历史之后的**一条 system 快照**"
              "(与 DSH 同形):每轮都变的东西放末尾,前面几千 token 的历史才能继续命中前缀缓存"
@@ -221,7 +221,8 @@ SEGMENT_RULES: tuple[SegmentRule, ...] = (
         order="⑥",
         name="对话投影",
         budget=config.BUDGET_CONVERSATION,
-        source="事件日志(events 表)里这一会话的 user / assistant 消息",
+        source="事件日志(events 表)里这一会话的 user / assistant 消息"
+               "(user 消息前的 [YYYY-MM-DD HH:MM] 是发送时刻,见 D196)",
         clipping="从最旧的一对开始丢,而且成对丢(不会留下孤立的 assistant 消息)",
         note=(
             "六段上限之和是 " + str(SEGMENT_BUDGET_SUM) + ",装得进硬上限 "
@@ -488,6 +489,8 @@ class TraceView:
     #: ⚠️ 报表的时段行**单独一格**,不复用 history/totals —— 那两格是"轨迹与预算"的口径
     report_rows: list[Any] = field(default_factory=list)
     report_totals: Any = None
+    #: D195:按来源分组的 token 账(主对话 / 看图 / 摘要 …)。
+    report_sources: list[Any] = field(default_factory=list)
     range_label: str = ""
     price_note: str = ""
     #: 消息过滤(全部 / 只看对话 / 只看系统)与**过滤后**要渲染的那些消息

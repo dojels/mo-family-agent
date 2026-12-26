@@ -1,0 +1,259 @@
+{% extends "base.html" %}
+{% block title %}{{ stock.name if stock else security_code }} · 个股分析{% endblock %}
+{% block body %}
+<div class="page wide finance-page">
+
+  <div class="page-head">
+    <div class="head-main">
+      <h1>{{ stock.name if stock else security_code }}</h1>
+      <p class="sub">
+        {{ security_code }}
+        {% if stock and stock.is_covered %}
+          · 已接入财报库
+          {% if stock.coverage and stock.coverage.first_period and stock.coverage.last_period %}
+            · {{ stock.coverage.first_period }} ～ {{ stock.coverage.last_period }} · {{ stock.coverage.period_count }} 个报告期
+          {% endif %}
+        {% elif stock %}
+          · 未接入财报库
+        {% endif %}
+      </p>
+    </div>
+    <div class="head-actions">
+      {% if generated_at %}<span class="page-meta">生成于 {{ generated_at }}</span>{% endif %}
+      <span class="page-meta">数据来源 经济服务</span>
+      <a class="pill" href="/finance">返回我的持仓</a>
+      <a class="pill" href="/finance/watchlist">自选跟踪</a>
+    </div>
+  </div>
+
+  {% if notice %}<section class="card finance-notice"><p>{{ notice }}</p></section>{% endif %}
+  {% if error %}<section class="card accent"><p class="warn">{{ error }}</p></section>{% endif %}
+
+  {% if service_error %}
+  <section class="card accent">
+    <h2>经济服务暂时不可用</h2>
+    <p class="warn">{{ service_error }}</p>
+    <p class="muted">请检查独立经济服务、LA_ECON_SERVICE_URL/TOKEN，以及服务端状态。</p>
+  </section>
+  {% else %}
+  <section class="card">
+    <div class="section-head">
+      <h2>持仓与自选</h2>
+      <span class="section-note">这里只显示当前成员的数据；编辑持仓仍在“我的持仓”页</span>
+    </div>
+    {% if stock.positions %}
+    <div class="finance-positions">
+      {% for p in stock.positions %}
+      <article class="finance-position">
+        <header class="finance-position-head">
+          <div class="finance-position-name">
+            <strong>{{ p.account_label or '默认账户' }}</strong>
+            {% if p.security_code %}<span class="muted">{{ p.security_code }}</span>{% endif %}
+            {% if p.priced and p.price_source == 'auto' %}<span class="tag">自动收盘</span>{% elif p.priced %}<span class="tag">手工报价</span>{% else %}<span class="tag fail">未报价</span>{% endif %}
+          </div>
+          <div class="finance-row-actions">
+            <a class="pill" href="/finance?edit={{ p.id }}#position-form">编辑持仓</a>
+          </div>
+        </header>
+        <dl class="finance-facts">
+          <div><dt>份额</dt><dd>{{ p.shares }}</dd></div>
+          <div><dt>总成本</dt><dd>{{ p.cost_total }} 元</dd></div>
+          <div><dt>最新报价</dt><dd>{% if p.priced %}{% if p.price_currency == 'HKD' and p.price_native %}{{ p.price_native }} HKD / {{ p.price }} 元{% else %}{{ p.price }} 元{% endif %}{% if p.price_change_pct %} <span class="{{ 'finance-down' if p.price_change_pct.startswith('-') else 'finance-up' }}">{{ p.price_change_pct }}</span>{% endif %}{% else %}—{% endif %}</dd></div>
+          <div><dt>市值</dt><dd>{% if p.market_value is not none %}{{ p.market_value }} 元{% else %}—{% endif %}</dd></div>
+          <div><dt>浮动盈亏</dt><dd>{% if p.unrealized_pnl is not none %}{{ p.unrealized_pnl }} 元（{{ p.unrealized_pnl_pct or '—' }}）{% else %}—{% endif %}</dd></div>
+          <div><dt>仓位占比</dt><dd>{{ p.weight_pct or '—' }}</dd></div>
+        </dl>
+        {% if p.note %}<p class="finance-note">{{ p.note }}</p>{% endif %}
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">当前没有这只股票的持仓记录。</p>
+    {% endif %}
+    <div class="finance-stock-watch">
+      {% if stock.watchlist %}
+      <span class="tag">已在自选</span>
+      <span class="muted">{{ stock.watchlist.note or '没有关注原因' }}</span>
+      {% else %}
+      <span class="tag">未加入自选</span>
+      {% endif %}
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>关联跟踪指标</h2>
+      <span class="section-note">跟踪值在 [数据追踪] 页查看/补充；这里管理这只股票绑定哪些指标</span>
+    </div>
+    {% if bound_tracking %}
+    <div class="finance-positions">
+      {% for b in bound_tracking %}
+      <article class="finance-position">
+        <header class="finance-position-head">
+          <div class="finance-position-name">
+            <strong>{{ b.indicator_name }}</strong>
+            {% if b.indicator_unit %}<span class="tag">{{ b.indicator_unit }}</span>{% endif %}
+            {% if b.latest %}<span class="tag">{{ b.latest.observed_on }}</span>{% else %}<span class="tag fail">未录入</span>{% endif %}
+          </div>
+          <div class="finance-row-actions">
+            <form method="post" action="/finance/stock/{{ security_code }}/binding/{{ b.id }}/delete">
+              <button class="small danger" type="submit">解绑</button>
+            </form>
+          </div>
+        </header>
+        <dl class="finance-facts">
+          <div><dt>最新值</dt><dd>{% if b.latest %}{{ b.latest.value }} {{ b.indicator_unit }}{% else %}—{% endif %}</dd></div>
+          <div><dt>日期</dt><dd>{% if b.latest %}{{ b.latest.observed_on }}{% else %}—{% endif %}</dd></div>
+          <div><dt>来源</dt><dd>{% if b.latest %}{{ b.latest.source_label or '手工录入' }}{% else %}—{% endif %}</dd></div>
+          <div><dt>绑定备注</dt><dd>{{ b.note or '—' }}</dd></div>
+        </dl>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">这只股票还没有绑定跟踪指标。可以从下面的可用指标中选择。</p>
+    {% endif %}
+    {% if indicator_choices %}
+    <form method="post" action="/finance/stock/{{ security_code }}/binding" class="finance-form">
+      <div class="finance-form-grid">
+        <label class="finance-field">绑定指标
+          <select name="indicator_key" required>
+            <option value="">选择指标</option>
+            {% for indicator in indicator_choices %}
+            <option value="{{ indicator.key }}"{% if binding_form.indicator_key == indicator.key %} selected{% endif %}>{{ indicator.name }}（{{ indicator.unit }} · {{ indicator.frequency_label }}）</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="finance-field">绑定备注
+          <input type="text" name="note" value="{{ binding_form.note }}" maxlength="200" placeholder="为什么看这个指标">
+        </label>
+      </div>
+      <div class="finance-form-actions">
+        <button type="submit">绑定指标</button>
+        <a class="pill" href="/finance/tracking">打开数据追踪</a>
+      </div>
+    </form>
+    {% else %}
+    <p class="muted">所有内置/自定义指标都已绑定到这只股票。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>核心分析</h2>
+      <span class="section-note">
+        {% if stock.analysis %}
+          最后编辑 {{ stock.analysis.updated_at }} · 作者 {{ '智能体' if stock.analysis.author == 'agent' else '你' }}
+        {% else %}
+          还没有保存分析
+        {% endif %}
+      </span>
+    </div>
+    {% if stock.analysis %}
+    <div class="finance-analysis-read">{{ stock.analysis.body }}</div>
+    {% else %}
+    <p class="muted">可以写核心逻辑、估值、催化剂、风险和跟踪点；也可以让经济智能体生成并保存分析。</p>
+    {% endif %}
+    {% if stock and stock.is_covered %}
+    <form method="post" action="/finance/stock/{{ security_code }}/analysis/generate" class="finance-form" onsubmit="if(!confirm('将用经济智能体生成的分析替换当前分析（旧版仍保留修订记录）？')) return false; var b=this.querySelector('button[type=submit]'); if(b){b.disabled=true; b.textContent='生成中…';} return true;">
+      <label class="finance-field">
+        让经济智能体生成分析（可选关注点）
+        <input type="text" name="instruction" maxlength="500" placeholder="例如：重点看经营现金流、毛利率和风险">
+      </label>
+      <div class="finance-form-actions">
+        <button type="submit">生成并保存分析</button>
+      </div>
+      <p class="finance-footnote">会调用经济服务与模型，可能需要几十秒；结果经数字核验后保存为“智能体”作者，覆盖当前分析但保留修订记录。</p>
+    </form>
+    {% endif %}
+    <details class="finance-analysis-edit"{% if analysis_error or not stock.analysis %} open{% endif %}>
+      <summary>编辑分析</summary>
+      <form method="post" action="/finance/stock/{{ security_code }}/analysis" class="finance-form">
+        <label class="finance-field">
+          分析正文
+          <textarea name="body" rows="10" maxlength="30000" placeholder="写下你对这只股票的核心逻辑、估值、催化剂、风险与跟踪点……">{{ analysis_body }}</textarea>
+        </label>
+        <div class="finance-form-actions">
+          <button type="submit">保存分析</button>
+        </div>
+      </form>
+      <p class="finance-footnote">保存的是纯文本分析；每次修改都会留修订记录。清空后保存会清除当前分析。个股分析目前不会改变持仓或行情数据。</p>
+    </details>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>投资收入（已实现）</h2>
+      <span class="section-note">流水口径，独立于持仓快照</span>
+    </div>
+    {% if stock.income and stock.income.has_transactions %}
+    <dl class="finance-facts">
+      <div><dt>流水持仓</dt><dd>{{ stock.income.shares }} 股</dd></div>
+      <div><dt>已实现盈亏</dt><dd>{{ stock.income.realized_pnl }} 元</dd></div>
+      <div><dt>分红净额</dt><dd>{{ stock.income.dividend_net }} 元</dd></div>
+      <div><dt>投资收入</dt><dd>{{ stock.income.investment_income }} 元</dd></div>
+    </dl>
+    <p class="finance-footnote">来自 <a href="/finance/income">投资收入</a> 的交易流水；不含当前浮动盈亏，不会自动改动持仓。</p>
+    {% else %}
+    <p class="muted">还没有该证券的交易流水。可在 <a href="/finance/income">投资收入</a> 登记买入、卖出或分红。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>研究资料</h2>
+      <span class="section-note">
+        {% if attachments %}
+          {{ attachments.count }} 份
+          {% if attachment_usage %} · 成员总用量 {{ attachment_usage.total_size_label }}{% if attachment_limits.max_total_label %} / {{ attachment_limits.max_total_label }}{% endif %}{% endif %}
+        {% else %}
+          年报、研报、调研记录等上传后只对当前成员可见
+        {% endif %}
+      </span>
+    </div>
+    {% if attachments_error %}
+    <p class="warn">附件暂时不可用：{{ attachments_error }}</p>
+    {% endif %}
+    {% if attachment_items %}
+    <div class="finance-attachments">
+      {% for a in attachment_items %}
+      <article class="finance-attachment">
+        <div class="finance-attachment-head">
+          <div class="finance-attachment-main">
+            <a href="/finance/stock/{{ security_code }}/attachments/{{ a.id }}/download"><strong>{{ a.title }}</strong></a>
+            <div class="finance-attachment-meta">{{ a.original_filename }} · {{ a.size_label }} · {{ a.uploaded_at }}</div>
+          </div>
+          <form method="post" action="/finance/stock/{{ security_code }}/attachments/{{ a.id }}/delete">
+            <button class="small danger" type="submit">移除</button>
+          </form>
+        </div>
+        {% if a.note %}<p class="finance-attachment-note">{{ a.note }}</p>{% endif %}
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">还没有上传研究资料。可以上传年报、研报、调研记录或图片，下载只对当前成员开放。</p>
+    {% endif %}
+    {% if not attachments_error %}
+    <form method="post" action="/finance/stock/{{ security_code }}/attachments" enctype="multipart/form-data" class="finance-form">
+      <div class="finance-form-grid">
+        <label class="finance-field">文件
+          <input type="file" name="file" required accept="{{ attachment_accept }}">
+        </label>
+        <label class="finance-field">标题（可选）
+          <input type="text" name="title" value="{{ attachment_form.title }}" maxlength="160" placeholder="默认使用文件名">
+        </label>
+        <label class="finance-field">备注
+          <input type="text" name="note" value="{{ attachment_form.note }}" maxlength="500" placeholder="资料来源、用途或口径">
+        </label>
+      </div>
+      <div class="finance-form-actions">
+        <button type="submit">上传附件</button>
+        <span class="muted">支持 PDF / Office / 文本 / CSV / 图片；单个不超过 20 MB。文件只存入经济服务状态库，不写财务数据库。</span>
+      </div>
+    </form>
+    {% endif %}
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

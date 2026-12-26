@@ -76,6 +76,8 @@ TOOL_META: dict[str, dict[str, Any]] = {
     "note_find": {"title": "翻笔记", "domain": "notes", "kind": "tool", "read_only": True},
     "note_add": {"title": "记笔记", "domain": "notes", "kind": "tool"},
     "note_change": {"title": "整理笔记(移/删/改名)", "domain": "notes", "kind": "tool"},
+    # ---- 经济智能体 ----
+    "finance_agent": {"title": "经济智能体", "domain": "system", "kind": "tool"},
     # ---- 基础能力层 ----
     "file": {"title": "读文件/看目录", "domain": "system", "kind": "tool", "read_only": True},
     "image_view": {"title": "看图", "domain": "system", "kind": "tool", "read_only": True},

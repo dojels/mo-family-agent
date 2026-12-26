@@ -255,7 +255,7 @@ class MemberScopedTasksTest(TempDbCase):
         personal = mine.create("只提醒我", kind="at", at="2026-10-18T20:00:00+08:00",
                                target_member_id=2, receipt=False)
         family = mine.create("全家提醒", kind="at", at="2026-10-18T20:00:00+08:00",
-                             receipt=False)
+                             target_member_id=0, receipt=False)
         other = ScheduleStore(conn, member_id=3)
         other.create("只提醒别人", kind="at", at="2026-10-18T20:00:00+08:00",
                      target_member_id=3, receipt=False)

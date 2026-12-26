@@ -172,14 +172,24 @@ def build_model_client(settings: config.Settings):
 def build_intake(services: Services):
     """装配拍照录入流水线。视觉客户端**按需现造**:识别是一次性调用,不是长期连接。"""
     from ..domain.study.intake import IntakeService
+    from ..llm.usage_ledger import record_usage
 
-    factory = None
-    if services.settings.provider != "fake" and services.settings.api_key:
-        factory = lambda: build_model_client(services.settings)  # noqa: E731
     member = getattr(services, "member", None)
     owner_session = (
         identity.session_id_for_member(member.id) if member is not None else None
     )
+    # D195:识别 / 解题 / 补拍用的是一次性客户端 —— 不挂账本,这些调用就一分钱都不记。
+    # 没有成员身份时(管理员页)落到一个固定的系统会话,报表照样数得到。
+    ledger_session = owner_session or "system:intake"
+    factory = None
+    if services.settings.provider != "fake" and services.settings.api_key:
+        def factory():  # noqa: F811 - 与上面的 None 二选一
+            client = build_model_client(services.settings)
+            if hasattr(client, "usage_sink"):
+                client.usage_sink = lambda usage, meta: record_usage(
+                    services.store, ledger_session, usage, meta,
+                )
+            return client
     return IntakeService(
         services.assistant,
         study=services.study,

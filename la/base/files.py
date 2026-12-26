@@ -37,6 +37,12 @@ class ReadOutcome:
     encoding: str = "utf-8"
     truncated_line: bool = False
     truncated_bytes: bool = False
+    #: 到了"一次 read 的字符上限"提前停下(不是错,是该翻页了)
+    truncated_chars: bool = False
+    #: 抽取层带来的说明(OCR 费用、哪些页没有文字层、原文被截断……)
+    extra_notes: tuple[str, ...] = ()
+    #: 内容来自"文件抽取"而不是本地文本:要带"外部内容,按资料处理"的提示
+    external: bool = False
 
     @property
     def first_line(self) -> int:
@@ -64,6 +70,7 @@ def read_text_window(
     limit: int = config.READ_MAX_LINES,
     max_line_chars: int = config.READ_MAX_LINE_CHARS,
     max_bytes: int = config.READ_MAX_BYTES,
+    max_chars: int = config.READ_MAX_CHARS,
 ) -> ReadOutcome:
     """读 [offset, offset+limit) 这些行。失败一律抛 BaseToolError(不抛 OSError)。"""
     if offset < 1:
@@ -83,7 +90,36 @@ def read_text_window(
     if not data:
         return ReadOutcome(display_path=str(path), total_lines=0)
     text, encoding = decode_text(data)
-    raw_lines = text.splitlines()
+    return window_text(
+        text, offset=offset, limit=limit, display_path=str(path), encoding=encoding,
+        max_line_chars=max_line_chars, max_bytes=max_bytes, max_chars=max_chars,
+    )
+
+
+def window_text(
+    text: str,
+    *,
+    offset: int = 1,
+    limit: int = config.READ_MAX_LINES,
+    display_path: str,
+    encoding: str = "utf-8",
+    max_line_chars: int = config.READ_MAX_LINE_CHARS,
+    max_bytes: int = config.READ_MAX_BYTES,
+    max_chars: int = config.READ_MAX_CHARS,
+    extra_notes: tuple[str, ...] | list[str] = (),
+    external: bool = False,
+) -> ReadOutcome:
+    """把一段文本按行切成窗口 —— **本地文本与文档抽取共用这一份**(D193)。
+
+    ⚠️ 为什么要按"字符"再卡一道:2000 行 / 51200 字节能装下的正文可能有三四万字,
+    到了会话层会被 JSON 截断(换行还要再转义),页脚一丢模型就不知道该从哪儿接着读。
+    按 max_chars 切,页脚永远在窗口里 —— 这才叫"能翻页"。
+    """
+    if offset < 1:
+        raise BaseToolError("offset 从 1 开始")
+    if limit < 1:
+        raise BaseToolError("limit 至少是 1")
+    raw_lines = str(text or "").splitlines()
     total = len(raw_lines)
     if total and offset > total:
         raise BaseToolError(
@@ -92,23 +128,31 @@ def read_text_window(
         )
 
     picked: list[tuple[int, str]] = []
-    used = 0
+    used_bytes = 0
+    used_chars = 0
     truncated_line = False
     truncated_bytes = False
+    truncated_chars = False
     for index in range(offset - 1, min(offset - 1 + limit, total)):
         line = raw_lines[index]
         if len(line) > max_line_chars:
             line = line[:max_line_chars] + " ... (line truncated to " + str(max_line_chars) + " chars)"
             truncated_line = True
-        cost = len(line.encode("utf-8")) + 1
-        if picked and used + cost > max_bytes:
+        cost_bytes = len(line.encode("utf-8")) + 1
+        cost_chars = len(line) + 1
+        if picked and used_bytes + cost_bytes > max_bytes:
             truncated_bytes = True
             break
+        if picked and used_chars + cost_chars > max_chars:
+            truncated_chars = True
+            break
         picked.append((index + 1, line))
-        used += cost
+        used_bytes += cost_bytes
+        used_chars += cost_chars
     return ReadOutcome(
-        display_path=str(path), lines=picked, total_lines=total, encoding=encoding,
+        display_path=display_path, lines=picked, total_lines=total, encoding=encoding,
         truncated_line=truncated_line, truncated_bytes=truncated_bytes,
+        truncated_chars=truncated_chars, extra_notes=tuple(extra_notes), external=external,
     )
 
 
@@ -129,13 +173,17 @@ def render_read(outcome: ReadOutcome) -> str:
                   + str(outcome.last_line + 1) + " to continue.)")
     else:
         footer = "(End of file - total " + str(outcome.total_lines) + " lines)"
-    notes: list[str] = []
+    notes: list[str] = list(outcome.extra_notes)
     if outcome.truncated_line:
         notes.append("有超长行被截断(单行上限 " + str(config.READ_MAX_LINE_CHARS) + " 字符)")
     if outcome.truncated_bytes:
         notes.append("本次输出已达字节上限(" + str(config.READ_MAX_BYTES) + " 字节),提前停在这里")
-    tail = ("\n⚠️ " + ";".join(notes)) if notes else ""
-    return head + " " + footer + "\n" + body + tail
+    if outcome.truncated_chars:
+        notes.append("本次已到单次字符上限(" + str(config.READ_MAX_CHARS)
+                     + " 字符),用 offset=" + str(outcome.last_line + 1) + " 接着读")
+    tail = ("\n⚠️ " + ";".join(note for note in notes if note)) if any(notes) else ""
+    prefix = (config.EXTERNAL_CONTENT_NOTICE + "\n") if outcome.external else ""
+    return prefix + head + " " + footer + "\n" + body + tail
 
 
 def list_directory(

@@ -1,0 +1,23 @@
+<div class="page-head">
+  <div class="head-main">
+    <h1>经济数据</h1>
+    {% if tab == 'positions' %}
+    <p class="sub">我的持仓：份额、总成本、自动收盘/手工覆盖和估值覆盖率。没有报价就不汇总市值，不拿部分市值冒充总值。</p>
+    {% elif tab == 'watchlist' %}
+    <p class="sub">我关注跟踪的股票，与持仓分开；这里只做列表与关注原因，不调用模型。</p>
+    {% elif tab == 'tracking' %}
+    <p class="sub">个人追踪指标：CPI、利率、黄金、茅台批价与自定义指标的最新值和历史趋势；股票绑定在个股页管理。</p>
+    {% elif tab == 'income' %}
+    <p class="sub">投资收入：手工交易流水按证券和账户做加权平均成本，只计算已实现盈亏与现金分红；不自动改动持仓快照。</p>
+    {% else %}
+    <p class="sub">经济数据底座：覆盖、构建、校验、官方原文复核和公告库。这一页只读，不写数据、不调模型。</p>
+    {% endif %}
+  </div>
+  <div class="head-actions">
+    {% if generated_at %}<span class="page-meta">生成于 {{ generated_at }}</span>{% endif %}
+    <span class="page-meta">数据来源 经济服务</span>
+    <a class="pill" href="/chat">去聊天</a>
+  </div>
+</div>
+
+{% include "_finance_tabs.html" %}

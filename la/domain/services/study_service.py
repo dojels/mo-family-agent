@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -22,25 +23,24 @@ from zoneinfo import ZoneInfo
 
 from ... import config
 from ...memory.archive import now_iso
+from ...storage import db
 from .. import ownership
 from ..artifacts import KIND_FILE, KIND_HTML
 from ..media import MediaStore
-from ..receipts import DOMAIN_ARTIFACT, DOMAIN_STUDY, Receipt, ReceiptError, ReceiptLog
-from ..study.audio import KIND_NONE as AUDIO_KIND_NONE
+from ..receipts import DOMAIN_STUDY, Receipt, ReceiptError, ReceiptLog
 from ..study.audio import describe_spec as describe_audio
 from ..study.audio import KIND_DICTATION, KIND_FOLLOW
 from ..study.audio import merge_audio_specs, plan_from_problem, spec_of
 from ..study.figure import crop_figure, expand_bbox, shrink_bbox
+from ..study.receipt import parse_sheet_receipt
 from ...ops import settings_store
-from ..study.sheet import (
-    SheetModel,
-    SheetProblem,
-    data_uri,
-    estimate_minutes,
-    label_for,
-    render_html as render_sheet_html,
-    steps_from_raw,
-)
+from ..study.cards import StudyCards
+from ..study.due import StudyDueReader
+from ..study.errors import StudyError
+from ..study.publish import StudySheetPublisher
+from ..study.sheet_model import StudySheetModelBuilder
+from ..study.push import StudyPushRenderer
+from ..study.sheet import SheetModel
 from ..schemas.study import (
     SUBJECTS,
     KnowledgePointCreate,
@@ -63,10 +63,6 @@ UNIT_ORD_BASE = 0        # 0 = 原题单元
 FIRST_DUE_DAYS = 1       # ⚠️ 新建单元**不要立刻到期**,否则上传 20 道题就被 20 道题轰炸
 DEFAULT_PUSH_TIME = "19:30"   # 默认推送时间:晚饭后,作业前的空档
 DEFAULT_PUSH_LIMIT = 10       # 一次最多列几道:Anki 手册反复警告"新手一天学几百张,随后被压垮"
-
-
-class StudyError(RuntimeError):
-    """错题域的领域错误。"""
 
 
 @dataclass
@@ -234,6 +230,25 @@ class StudyService:
         self.policy = build_policy(srs_engine, tzid=tzid)
         # 统一写入回执(M7)
         self.receipts = receipts
+        self._cards = StudyCards(
+            conn, knowledge_point_text=self.knowledge_point_text, get_problem=self.get_problem,
+        )
+        self._due = StudyDueReader(conn, now=self._current_time, owner_clause=self._owner_clause)
+        self._sheets = StudySheetPublisher(
+            artifacts=lambda: self.artifacts, receipts=lambda: self.receipts,
+            emit=self._emit, build_model=self.build_sheet_model, now=self._current_time,
+            settings=self.settings, sheet_items=self._sheet_items,
+            get_problem=self.get_problem, schedule_note=self.schedule_note,
+        )
+        self._sheet_models = StudySheetModelBuilder(
+            conn, media=lambda: self.media, artifacts=lambda: self.artifacts,
+            now=self._current_time, settings=self.settings, sheet_items=self._sheet_items,
+        )
+        self._push = StudyPushRenderer(
+            settings=self.settings, now=self._current_time,
+            due_problem_items=self.due_problem_items, due_items=self.due_items,
+            schedule_note=self.schedule_note,
+        )
 
     def now(self) -> datetime:
         """这个服务认为的"现在"(配置时区)。工具层要时间戳时用它,别用私有方法。"""
@@ -1063,7 +1078,7 @@ class StudyService:
             "history": history[:30],
             "assets": assets,
             # 录入时生成并绑定的图形与声音(家长要能在这儿核对,见 D107)
-            "materials": self._question_assets(raw) if raw is not None else {},
+            "materials": self._cards.question_assets(raw) if raw is not None else {},
             "schedule_note": self.schedule_note(),
         }
 
@@ -1386,149 +1401,17 @@ class StudyService:
             moment = moment.replace(tzinfo=ZoneInfo("UTC"))
         return moment.astimezone(ZoneInfo(self.tzid)).strftime("%Y-%m-%d %H:%M")
 
-    def _question_assets(self, row: Any) -> dict[str, Any]:
-        """题目**自带的两样素材**:图形(裁剪/矢量重绘)与声音(听力/听写的音频)。
-
-        ⭐ 两样都是**录入那一刻**就做好并绑在题上的(见 D104 / D107),所以这里只从库里读,
-        不重新生成。孩子端也要看到它们 —— 听力题没有声音就不是那道题,图形题没有图也不是。
-        """
-        try:
-            figure = json.loads(row["figure_spec"] or "{}")
-        except Exception:  # noqa: BLE001
-            figure = {}
-        audio = spec_of(row["audio_spec"])
-        # ⚠️ 手输的题(聊天里"录错题"、网页"手工录一道")**从来没走过识别**,于是
-        #    audio_spec 是空的;模板以前一律写"这题不需要声音"—— 实测 #14 一道语文
-        #    听写题就被这句话盖掉了。这里如实算一句:这题**看着要不要出声**。
-        pending_plan = None
-        if not audio and not row["audio_artifact_id"]:
-            pending_plan = plan_from_problem(
-                stem=row["stem_text"], answer=row["answer_text"],
-                subject=str(row["subject"] or ""),
-                extra_hints=self.knowledge_point_text(int(row["id"])),
-            )
-        asset_id = row["figure_asset_id"]
-        try:
-            photos = [int(item) for item in json.loads(row["asset_ids"] or "[]")]
-        except Exception:  # noqa: BLE001
-            photos = []
-        return {
-            # 📷 可**直接粘进页面**的句柄:内联器认 /assets/<素材 id>(见 D110)。
-            #    ⚠️ 只给整数 id 是不够的 —— 模型没法把它变成引用(实测就是这么漏掉图与声音的)。
-            "photo_handles": ["/assets/" + str(item) for item in photos],
-            "figure_handle": ("/assets/" + str(asset_id)) if asset_id else None,
-            # 图形:矢量重绘优先(SVG 源码,模板里直接内联),裁剪图永远留着当证据
-            "figure_svg": str(figure.get("svg") or ""),
-            "figure_asset_id": int(asset_id) if asset_id else None,
-            "figure_source": str(row["figure_source"] or ""),
-            "figure_kind": str(figure.get("kind") or ""),
-            "figure_needs_check": bool(figure.get("needs_check")),
-            "figure_rotation": int(figure.get("rotation_applied") or 0),
-            "figure_description": str(figure.get("description") or ""),
-            # 声音:句柄给下游直接用,别让它再合成一遍(重做会得到另一段声音)
-            "audio_artifact_id": row["audio_artifact_id"],
-            "audio_handle": ("/artifacts/" + str(row["audio_artifact_id"])
-                             if row["audio_artifact_id"] else None),
-            "audio_label": str(audio.get("label") or ""),
-            "audio_purpose": str(audio.get("purpose") or ""),
-            "audio_note": describe_audio(audio),
-            "audio_error": str(audio.get("error") or ""),
-            "audio_seconds": float(audio.get("seconds") or 0),
-            # 给家长核对用的几项:要念的原文 / 音色 / 谁合成的 / 花了多少
-            "audio_text": str(audio.get("text") or ""),
-            "audio_voice": str(audio.get("voice") or ""),
-            "audio_provider": str(audio.get("provider") or ""),
-            "audio_spent_yuan": float(audio.get("spent_yuan") or 0),
-            # 没生成音频时,"这题要不要出声"的诚实回答(空串 = 真的不需要)。
-            # fixable = 题干/答案里读得出要念什么,补做一次就有声了。
-            "audio_hint": (
-                "" if (audio or row["audio_artifact_id"] or pending_plan is None)
-                else pending_plan.describe()
-            ),
-            "audio_fixable": bool(pending_plan is not None and pending_plan.ok),
-        }
-
+    # -- 卡片视图(实现搬到 study/cards.py) --------------------------------
     def render_card(self, unit_id: int, *, perspective: str = "child") -> dict[str, Any]:
-        """一张复习卡(**按单元**)。
-
-        ⚠️ 孩子端**只有**题干 + 图片 + 两个按钮;家长端才有知识点、错因、复习状态。
-        这条边界是能力域 §6.5 明确划的:不把家长视角下的评价暴露给孩子。
-
-        ⭐ 孩子端的清单请用 `render_problem_card`(一道题一张卡):单元是**记账单位**,
-        不是"孩子要做几遍"的单位 —— 见 D108。
-        """
-        if perspective not in ("child", "parent"):
-            raise StudyError("视角只能是 child 或 parent")
-        row = self.conn.execute(
-            "SELECT * FROM app_review_units WHERE id = ?", (unit_id,)
-        ).fetchone()
-        if row is None:
-            raise StudyError("复习单元不存在: " + str(unit_id))
-        card = self.render_problem_card(
-            int(row["problem_id"]), unit_ids=[int(unit_id)], perspective=perspective
-        )
-        card["unit_id"] = int(unit_id)
-        card["due_date_local"] = row["due_date_local"]
-        if perspective == "parent":
-            # 单元自己的那几项(按单元的弱点统计,不是整题的)
-            card["fsrs_state"] = row["fsrs_state"]
-            card["reps"] = int(row["reps"])
-            card["lapses"] = int(row["lapses"])
-            kp = self.conn.execute(
-                "SELECT name FROM app_knowledge_points WHERE id = ?", (row["kp_id"],)
-            ).fetchone() if row["kp_id"] else None
-            card["knowledge_point"] = kp["name"] if kp else None
-        return card
+        return self._cards.render_card(unit_id, perspective=perspective)
 
     def render_problem_card(
         self, problem_id: int, *, unit_ids: Sequence[int] | None = None,
         perspective: str = "child",
     ) -> dict[str, Any]:
-        """一道题的复习卡。⭐ **孩子端一道题只有一张卡**(D108)。
-
-        用户 2026-10-13 报的:"今日复习里,怎么有重复的" —— 一道题有几个知识点就有几个
-        复习单元,而它们的首次到期是**同一天**,于是同一道题连着出现三四遍(实测 #1 三张)。
-        单元是**记账单位**(为了分清他卡在「通分」还是「约分」),不是"要做几遍"的单位。
-        """
-        if perspective not in ("child", "parent"):
-            raise StudyError("视角只能是 child 或 parent")
-        self.get_problem(problem_id)
-        row = self.conn.execute("SELECT * FROM app_problems WHERE id = ?",
-                                (int(problem_id),)).fetchone()
-        if row is None:
-            raise StudyError("错题不存在: " + str(problem_id))
-        ids = [int(value) for value in (unit_ids or [])]
-        if not ids:
-            ids = [int(item["id"]) for item in self.conn.execute(
-                "SELECT id FROM app_review_units WHERE problem_id = ? AND suspended = 0"
-                " ORDER BY ord", (int(problem_id),)).fetchall()]
-        points = [str(item["name"]) for item in self.conn.execute(
-            "SELECT k.name FROM app_problem_kps pk JOIN app_knowledge_points k ON k.id = pk.kp_id"
-            " WHERE pk.problem_id = ? ORDER BY k.name", (int(problem_id),)).fetchall()]
-        card: dict[str, Any] = {
-            # ⚠️ unit_id 保留(单数):老调用方(工具/测试)还在按它记账
-            "unit_id": ids[0] if ids else None,
-            "unit_ids": ids,
-            "problem_id": int(problem_id),
-            "perspective": perspective,
-            "subject": row["subject"],
-            "stem_text": row["stem_text"],
-            "asset_ids": [int(item) for item in json.loads(row["asset_ids"] or "[]")],
-            "knowledge_points": points,
-        }
-        card.update(self._question_assets(row))
-        if perspective == "child":
-            card["buttons"] = [{"label": "忘了", "rating": 1}, {"label": "会了", "rating": 3}]
-            card["guidance"] = "先自己想一想,想不出来就点「忘了」——没有关系。"
-            if len(ids) > 1:
-                # 说清楚"这一下会记到几个单元" —— 不然家长会以为漏记了
-                card["guidance"] += "(这题今天有 " + str(len(ids)) + " 个单元到期,一次作答一起记。)"
-            return card
-        card.update({
-            "answer_text": row["answer_text"],
-            "explanation": row["explanation"],
-        })
-        return card
+        return self._cards.render_problem_card(
+            problem_id, unit_ids=unit_ids, perspective=perspective,
+        )
 
     # -- 统计 -------------------------------------------------------------
     def stats(self, *, today: str | None = None) -> StudyStats:
@@ -1680,7 +1563,7 @@ class StudyService:
 
     def _apply_unit_review(
         self, unit_id: int, rating: int, *, elapsed_ms: int | None = None,
-        source: str = "review",
+        source: str = "review", at: datetime | None = None,
     ) -> dict[str, Any]:
         """把一次评分落到**一个单元**上:改 FSRS 状态 + 追加一条复习日志。
 
@@ -1699,7 +1582,9 @@ class StudyService:
         ).fetchone()
         if row is None:
             raise StudyError("复习单元不存在: " + str(unit_id))
-        now = self._current_time()
+        # ⭐ at 只给"补记历史回执"用:按回执当天算下一次,而不是按补记那一刻。
+        #    正常复习不传,仍然是"现在"。
+        now = at or self._current_time()
         state = self._unit_state(row)
         result = self.policy.review(state, int(rating), now)
         self.conn.execute(
@@ -1749,6 +1634,7 @@ class StudyService:
         source: str = "review",
         actor: str = "user",
         session_id: str | None = None,
+        at: datetime | None = None,
     ) -> dict[str, Any]:
         """一次作答记到这道题**今天到期的那些单元**上(D108)。
 
@@ -1759,7 +1645,7 @@ class StudyService:
         # ⚠️ 直接查这道题今天到期的单元(2026-10-18 审计修):以前是先取
         #    due_problem_groups(limit=200) 再在里面找 —— 到期题超过 200 道之后,
         #    第 201 道之后的作答会静默记 0 个单元(界面还显示成功,等于这次学习没发生)。
-        day = today or self._current_time().date().isoformat()
+        day = today or (at or self._current_time()).date().isoformat()
         clause, owner_params = self._owner_clause("p.owner_id")
         rows = self.conn.execute(
             "SELECT u.id FROM app_review_units u"
@@ -1774,64 +1660,214 @@ class StudyService:
             # 没有到期的单元:可能是重复提交,也可能是它已经复习过了 —— 不报错,如实说 0 个
             return {"problem_id": int(problem_id), "units": 0, "log_ids": [],
                     "due_date_local": None, "rating": int(rating)}
-        applied: list[dict[str, Any]] = []
-        for unit_id in unit_ids:
-            info = self._apply_unit_review(unit_id, rating, elapsed_ms=elapsed_ms, source=source)
-            applied.append({
-                "unit_id": int(unit_id),
-                "log_id": info["log_id"],
-                "before": self._review_before(info["row"]),
-                "result": info["result"],
-            })
-        last = applied[-1]["result"]
-        # ⚠️ 一道题多个复习单元的到期日可能分叉:回执/界面上的“下次复习”
-        #    必须取**最早**的那个(2026-10-18 审计),否则会报一个偏晚的日期,漏掉
-        #    明天就该复习的单元。
-        due_dates = [str(item["result"].due_date_local)
-                     for item in applied
-                     if getattr(item["result"], "due_date_local", None)]
-        next_due = min(due_dates) if due_dates else last.due_date_local
-        if self.receipts is not None:
-            self.receipts.record(
-                kind="study.review",
-                domain=DOMAIN_STUDY,
-                label=("记复习:" + str(int(rating)) + " 分(错题 #" + str(int(problem_id))
-                       + (" 的 " + str(len(applied)) + " 个单元)" if len(applied) > 1 else ")")),
-                detail={"problem_id": int(problem_id), "rating": int(rating),
-                        "unit_ids": [item["unit_id"] for item in applied],
-                        "log_ids": [item["log_id"] for item in applied],
-                        "due_date_local": next_due},
-                undo_plan={
-                    "type": "review_batch",
-                    "items": [{"unit_id": item["unit_id"], "log_id": item["log_id"],
-                               "before": item["before"]} for item in applied],
-                },
-                actor=actor,
-                session_id=session_id,
-            )
-        self.conn.commit()
-        for item in applied:
-            self._emit(
-                "study.review.recorded",
-                {"unit_id": item["unit_id"], "problem_id": int(problem_id),
-                 "rating": int(rating), "interval_days": round(item["result"].interval_days, 3),
-                 "state": item["result"].state},
-                key="study.review.recorded:" + str(item["log_id"]),
-            )
-        if self._audit is not None:
-            self._audit(
-                actor=actor, action="study.review.record",
-                target="problem:" + str(int(problem_id)),
-                detail={"rating": int(rating), "units": len(applied),
-                        "due_date_local": next_due},
-                session_id=session_id,
-            )
-            self.conn.commit()
+        with db.transaction(self.conn):
+            applied: list[dict[str, Any]] = []
+            for unit_id in unit_ids:
+                info = self._apply_unit_review(
+                    unit_id, rating, elapsed_ms=elapsed_ms, source=source, at=at
+                )
+                applied.append({
+                    "unit_id": int(unit_id),
+                    "log_id": info["log_id"],
+                    "before": self._review_before(info["row"]),
+                    "result": info["result"],
+                })
+            last = applied[-1]["result"]
+            # ⚠️ 一道题多个复习单元的到期日可能分叉:回执/界面上的“下次复习”
+            #    必须取**最早**的那个(2026-10-18 审计),否则会报一个偏晚的日期,漏掉
+            #    明天就该复习的单元。
+            due_dates = [str(item["result"].due_date_local)
+                         for item in applied
+                         if getattr(item["result"], "due_date_local", None)]
+            next_due = min(due_dates) if due_dates else last.due_date_local
+            if self.receipts is not None:
+                self.receipts.record(
+                    kind="study.review",
+                    domain=DOMAIN_STUDY,
+                    label=("记复习:" + str(int(rating)) + " 分(错题 #" + str(int(problem_id))
+                           + (" 的 " + str(len(applied)) + " 个单元)" if len(applied) > 1 else ")")),
+                    detail={"problem_id": int(problem_id), "rating": int(rating),
+                            "unit_ids": [item["unit_id"] for item in applied],
+                            "log_ids": [item["log_id"] for item in applied],
+                            "due_date_local": next_due},
+                    undo_plan={
+                        "type": "review_batch",
+                        "items": [{"unit_id": item["unit_id"], "log_id": item["log_id"],
+                                   "before": item["before"]} for item in applied],
+                    },
+                    actor=actor,
+                    session_id=session_id,
+                )
+            for item in applied:
+                self._emit(
+                    "study.review.recorded",
+                    {"unit_id": item["unit_id"], "problem_id": int(problem_id),
+                     "rating": int(rating), "interval_days": round(item["result"].interval_days, 3),
+                     "state": item["result"].state},
+                    key="study.review.recorded:" + str(item["log_id"]),
+                    commit=False,
+                )
+            if self._audit is not None:
+                self._audit(
+                    actor=actor, action="study.review.record",
+                    target="problem:" + str(int(problem_id)),
+                    detail={"rating": int(rating), "units": len(applied),
+                            "due_date_local": next_due},
+                    session_id=session_id,
+                )
         return {
             "problem_id": int(problem_id), "units": len(applied),
             "unit_ids": [item["unit_id"] for item in applied],
             "log_ids": [item["log_id"] for item in applied],
             "due_date_local": next_due, "rating": int(rating),
+        }
+
+    # -- 错题卷回执 -------------------------------------------------------
+    def _sheet_problem_ids(self, day: str, *, expected: int | None = None) -> list[int]:
+        """从**当天那张卷子**的 HTML 里反查题目 id(老回执只有计数时用)。
+
+        ⚠️ 不猜"大概是哪几道":卷面每个 .q 都带 data-unit(单元 id),
+           单元 id 在库里唯一对应一道题。找不到卷子/对不上就返回空,由调用方如实拒绝。
+        ⭐ expected:同一张卷子可能重出过几版,优先挑"题数正好等于回执答题数"的那一版。
+        """
+        if self.artifacts is None:
+            return []
+        try:
+            rows = self.conn.execute(
+                "SELECT id FROM app_artifacts WHERE kind = ? AND label LIKE ?"
+                " ORDER BY created_at DESC, id DESC LIMIT 10",
+                (KIND_HTML, "%" + str(day) + "%"),
+            ).fetchall()
+        except Exception:  # noqa: BLE001 - 读不到卷子只是"对不上",不是崩溃
+            return []
+        for row in rows:
+            try:
+                artifact = self.artifacts.get(str(row["id"]))
+                html = self.artifacts.read_bytes(artifact).decode("utf-8", "ignore")
+            except Exception:  # noqa: BLE001
+                continue
+            found: list[int] = []
+            for units in re.findall(r'data-unit="([0-9,]+)"', html or ""):
+                for raw in str(units).split(","):
+                    try:
+                        unit_id = int(raw)
+                    except ValueError:
+                        continue
+                    unit = self.conn.execute(
+                        "SELECT problem_id FROM app_review_units WHERE id = ?", (unit_id,)
+                    ).fetchone()
+                    if unit is None:
+                        continue
+                    problem_id = int(unit["problem_id"])
+                    if problem_id not in found:
+                        found.append(problem_id)
+                    break
+            if expected is None or len(found) == expected:
+                return found
+        return []
+
+    def _legacy_receipt_verdicts(self, receipt: Any) -> dict[int, int]:
+        """老回执(**没有明细**)的退路:按当天卷面的题目顺序 + 计数还原。
+
+        规则刻意保守:
+          * 会了 + 忘了 必须正好等于卷面题数;
+          * 忘了 > 0 时必须带"需要再讲的:第 N 题"(否则不知道是哪几道);
+          * 任何一条不满足都返回空 —— 宁可让用户重发/重出卷,也不猜着记。
+        """
+        ids = self._sheet_problem_ids(receipt.day, expected=receipt.answered)
+        if not ids or receipt.answered != len(ids):
+            return {}
+        if receipt.no_count and not receipt.again_positions:
+            return {}
+        positions = set(receipt.again_positions)
+        if any(item < 1 or item > len(ids) for item in positions):
+            return {}
+        return {
+            problem_id: (1 if index in positions else 3)
+            for index, problem_id in enumerate(ids, start=1)
+        }
+
+    def record_sheet_receipt(
+        self,
+        text: str,
+        *,
+        actor: str = "user",
+        session_id: str | None = None,
+        at: datetime | None = None,
+    ) -> dict[str, Any]:
+        """把一段「【错题卷回执】」**真的记进复习日志**。
+
+        ⭐ 这是 2026-12-06 用户报的那件事的修法:回执不再交给模型"看着办"。
+           模型 2026-11-27 / 12-01 / 12-03 三次只回了"记好了",一次 quiz_write 都没调,
+           于是题目的到期日停在原地,推送天天是同一批。
+        """
+        receipt = parse_sheet_receipt(text)
+        if receipt is None:
+            raise StudyError("这不是错题卷回执")
+        if not receipt.day:
+            raise StudyError("回执里没有日期,认不出是哪一天的卷子")
+        verdicts = dict(receipt.verdicts)
+        source = "明细"
+        if not verdicts:
+            verdicts = self._legacy_receipt_verdicts(receipt)
+            source = "卷面"
+        if not verdicts:
+            if receipt.unanswered:
+                raise StudyError("这张回执全部标了「未做」,没有可记的。")
+            raise StudyError(
+                "这张回执只有「会了 N 道 / 忘了 M 道」,对不上当天卷面的题目数或题号;"
+                "为了不乱记,这次没有写。请重新出一次卷再回执(新卷会带明细)。"
+            )
+        # 回执当天 20:30 是"复习发生"的默认时刻;补记更早的回执就用那一天,
+        # 而不是补记的今天 —— 否则间隔会整体往后漂。
+        moment = at or self._current_time()
+        if moment.date().isoformat() != receipt.day:
+            moment = datetime.fromisoformat(receipt.day + "T20:30:00").replace(
+                tzinfo=ZoneInfo(self.tzid)
+            )
+        recorded: list[dict[str, Any]] = []
+        skipped: list[int] = []
+        for problem_id in sorted(verdicts):
+            rating = int(verdicts[problem_id])
+            info = self.record_problem_review(
+                problem_id, rating, today=receipt.day, at=moment,
+                source="receipt", actor=actor, session_id=session_id,
+            )
+            if int(info.get("units") or 0) <= 0:
+                skipped.append(problem_id)
+            else:
+                recorded.append({
+                    "problem_id": problem_id,
+                    "rating": rating,
+                    "units": int(info.get("units") or 0),
+                    "due_date_local": info.get("due_date_local"),
+                })
+        if not recorded:
+            raise StudyError(
+                "回执里的题号都没有「当天到期」的复习单元(可能已经记过了;"
+                "或者这批题已经被归档)。这次没有写。"
+            )
+        due_dates = [str(item["due_date_local"]) for item in recorded
+                     if item.get("due_date_local")]
+        next_due = min(due_dates) if due_dates else ""
+        ok = sum(1 for item in recorded if item["rating"] == 3)
+        no = sum(1 for item in recorded if item["rating"] == 1)
+        bits = ["已按回执记好:" + str(ok) + " 道会了"]
+        if no:
+            bits.append(str(no) + " 道忘了")
+        bits.append("共 " + str(len(recorded)) + " 道 / "
+                    + str(sum(item["units"] for item in recorded)) + " 个复习单元")
+        text_out = "、".join(bits)
+        if next_due:
+            text_out += "。下次复习最早 " + next_due
+        if receipt.unanswered:
+            text_out += "。另有 " + str(receipt.unanswered) + " 道未做,没有记"
+        if skipped:
+            text_out += "。另有 " + str(len(skipped)) + " 道没有到期单元,已跳过"
+        return {
+            "ok": True, "day": receipt.day, "source": source,
+            "recorded": recorded, "skipped": skipped,
+            "next_due": next_due, "message": text_out + "。",
         }
 
     def record_review(
@@ -1850,54 +1886,54 @@ class StudyService:
         而且 `last_interval_days` 与 `interval_days` 的对比就是"这次进步了没"。
         这些字段第一天就要存全,以后补不回来。
         """
-        info = self._apply_unit_review(unit_id, rating, elapsed_ms=elapsed_ms, source=source)
-        result, row, log_cursor, state = info["result"], info["row"], info["log_id"], info["state_before"]
-        if self.receipts is not None:
-            self.receipts.record(
-                kind="study.review",
-                domain=DOMAIN_STUDY,
-                label="记复习:" + str(rating) + " 分(单元 #" + str(unit_id) + ")",
-                detail={"unit_id": unit_id, "rating": int(rating),
+        with db.transaction(self.conn):
+            info = self._apply_unit_review(unit_id, rating, elapsed_ms=elapsed_ms, source=source)
+            result, row, log_cursor, state = info["result"], info["row"], info["log_id"], info["state_before"]
+            if self.receipts is not None:
+                self.receipts.record(
+                    kind="study.review",
+                    domain=DOMAIN_STUDY,
+                    label="记复习:" + str(rating) + " 分(单元 #" + str(unit_id) + ")",
+                    detail={"unit_id": unit_id, "rating": int(rating),
+                            "log_id": int(log_cursor),
+                            "from_state": state.state, "to_state": result.state,
+                            "due_date_local": result.due_date_local},
+                    # 撤销 = 单元状态回到复习前 + 删掉这条复习日志。
+                    # ⚠️ 日志是训练 FSRS 的依据,所以只删"刚写的那一条",不多删一笔。
+                    undo_plan={
+                        "type": "review",
+                        "unit_id": unit_id,
                         "log_id": int(log_cursor),
-                        "from_state": state.state, "to_state": result.state,
-                        "due_date_local": result.due_date_local},
-                # 撤销 = 单元状态回到复习前 + 删掉这条复习日志。
-                # ⚠️ 日志是训练 FSRS 的依据,所以只删"刚写的那一条",不多删一笔。
-                undo_plan={
-                    "type": "review",
-                    "unit_id": unit_id,
-                    "log_id": int(log_cursor),
-                    "before": {
-                        "stability": float(row["stability"]),
-                        "difficulty": float(row["difficulty"]),
-                        "fsrs_state": row["fsrs_state"],
-                        "reps": int(row["reps"]),
-                        "lapses": int(row["lapses"]),
-                        "last_review_utc": row["last_review_utc"],
-                        "due_utc": row["due_utc"],
-                        "due_date_local": row["due_date_local"],
+                        "before": {
+                            "stability": float(row["stability"]),
+                            "difficulty": float(row["difficulty"]),
+                            "fsrs_state": row["fsrs_state"],
+                            "reps": int(row["reps"]),
+                            "lapses": int(row["lapses"]),
+                            "last_review_utc": row["last_review_utc"],
+                            "due_utc": row["due_utc"],
+                            "due_date_local": row["due_date_local"],
+                        },
                     },
-                },
-                actor=actor,
-                session_id=session_id,
+                    actor=actor,
+                    session_id=session_id,
+                )
+            self._emit(
+                "study.review.recorded",
+                {"unit_id": unit_id, "problem_id": int(row["problem_id"]), "rating": int(rating),
+                 "interval_days": round(result.interval_days, 3), "state": result.state},
+                # 用**复习日志行的 id** 做幂等键:它是这次复习的自然身份,
+                # 而时间戳在固定时钟下会撞(测试里就是固定时钟)。
+                key="study.review.recorded:" + str(log_cursor),
+                commit=False,
             )
-        self.conn.commit()
-        self._emit(
-            "study.review.recorded",
-            {"unit_id": unit_id, "problem_id": int(row["problem_id"]), "rating": int(rating),
-             "interval_days": round(result.interval_days, 3), "state": result.state},
-            # 用**复习日志行的 id** 做幂等键:它是这次复习的自然身份,
-            # 而时间戳在固定时钟下会撞(测试里就是固定时钟)。
-            key="study.review.recorded:" + str(log_cursor),
-        )
-        if self._audit is not None:
-            self._audit(
-                actor=actor, action="study.review.record", target="unit:" + str(unit_id),
-                detail={"rating": int(rating), "interval_days": round(result.interval_days, 3),
-                        "state": result.state},
-                session_id=session_id,
-            )
-            self.conn.commit()
+            if self._audit is not None:
+                self._audit(
+                    actor=actor, action="study.review.record", target="unit:" + str(unit_id),
+                    detail={"rating": int(rating), "interval_days": round(result.interval_days, 3),
+                            "state": result.state},
+                    session_id=session_id,
+                )
         return result
 
     def _restore_unit(self, unit_id: Any, before: dict[str, Any]) -> None:
@@ -1948,36 +1984,8 @@ class StudyService:
     def due_problem_groups(
         self, *, today: str | None = None, limit: int = 20, subject: str | None = None
     ) -> list[dict[str, Any]]:
-        """今天到期的题,**按题归并**(每道题带上它今天到期的单元 id)。
+        return self._due.due_problem_groups(today=today, limit=limit, subject=subject)
 
-        ⭐ 为什么必须归并(用户 2026-10-13 报的"今日复习里怎么有重复的"):
-           一道题有几个知识点就有几个单元,而它们的首次到期是**同一天** ——
-           不归并的话孩子端会看到同一道题连着出现三四遍(实测 #1 一次 3 张)。
-        """
-        day = today or self._current_time().date().isoformat()
-        sql = (
-            "SELECT u.id AS unit_id, u.problem_id, u.due_date_local, u.ord"
-            " FROM app_review_units u JOIN app_problems p ON p.id = u.problem_id"
-            " WHERE u.suspended = 0 AND p.status <> 'archived' AND u.due_date_local <= ?"
-        )
-        clause, owner_params = self._owner_clause("p.owner_id")
-        sql += " AND " + clause
-        params: list[Any] = [day, *owner_params]
-        if subject:
-            sql += " AND p.subject = ?"
-            params.append(subject)
-        sql += " ORDER BY u.due_date_local, u.problem_id, u.ord LIMIT ?"
-        # ⚠️ 多取一些:一个单元一行,归并之后条数会变少 —— 按 limit 取会把题数截短
-        params.append(max(1, int(limit)) * 6)
-        groups: dict[int, dict[str, Any]] = {}
-        for row in self.conn.execute(sql, tuple(params)).fetchall():
-            problem_id = int(row["problem_id"])
-            group = groups.setdefault(problem_id, {
-                "problem_id": problem_id, "unit_ids": [],
-                "due_date_local": row["due_date_local"],
-            })
-            group["unit_ids"].append(int(row["unit_id"]))
-        return list(groups.values())[:max(1, int(limit))]
 
     def review_queue(
         self, *, subject: str | None = None, limit: int = 20, today: str | None = None
@@ -2008,37 +2016,11 @@ class StudyService:
             "先用它验证孩子愿不愿意用,再换成 FSRS(改 LA_SRS_ENGINE=fsrs 即可)。"
         )
 
-    def due_items(self, *, today: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
-        """今天该复习的条目(带学科/题干/知识点)—— 推送文本与界面共用同一份口径。"""
-        day = today or self._current_time().date().isoformat()
-        clause, params = self._owner_clause("p.owner_id")
-        rows = self.conn.execute(
-            "SELECT u.id AS unit_id, u.problem_id, u.ord, u.due_date_local, u.lapses, u.reps,"
-            " p.subject, p.stem_text, p.asset_ids, k.name AS kp_name"
-            " FROM app_review_units u JOIN app_problems p ON p.id = u.problem_id"
-            " LEFT JOIN app_knowledge_points k ON k.id = u.kp_id"
-            " WHERE u.suspended = 0 AND p.status <> 'archived'"
-            " AND u.due_date_local <= ? AND " + clause
-            + " ORDER BY u.due_date_local, u.problem_id, u.ord LIMIT ?",
-            (day, *params, int(limit)),
-        ).fetchall()
-        items: list[dict[str, Any]] = []
-        for row in rows:
-            items.append(
-                {
-                    "unit_id": int(row["unit_id"]),
-                    "problem_id": int(row["problem_id"]),
-                    "ord": int(row["ord"]),
-                    "subject": row["subject"],
-                    "stem_text": row["stem_text"],
-                    "knowledge_point": row["kp_name"],
-                    "due_date_local": row["due_date_local"],
-                    "lapses": int(row["lapses"] or 0),
-                    "reps": int(row["reps"] or 0),
-                    "asset_count": len(json.loads(row["asset_ids"] or "[]")),
-                }
-            )
-        return items
+    def due_items(
+        self, *, today: str | None = None, limit: int | None = 50
+    ) -> list[dict[str, Any]]:
+        return self._due.due_items(today=today, limit=limit)
+
 
     def merged_audio_today(
         self, *, today: str | None = None, build: bool = True
@@ -2169,100 +2151,25 @@ class StudyService:
             "error": "",
         }
 
+    # -- 每日推送(渲染实现搬到 study/push.py) -----------------------------
     def push_state(self, *, now: datetime | None = None) -> dict[str, Any]:
-        """今天推送的状态。⚠️ 只回答"该不该推、几点推、有多少道",**不负责发**。"""
-        moment = now or self._current_time()
-        settings = self.settings()
-        # ⚠️ due_count 是**几道题**,不是几个单元(单元数单独给 due_units):
-        #    界面上写的是"N 道",按单元算会把同一道题数三遍(D108)。
-        due = self.due_problem_items(today=moment.date().isoformat(), limit=200)
-        units = self.due_items(today=moment.date().isoformat(), limit=1000)
-        return {
-            **settings.as_dict(),
-            "today": moment.date().isoformat(),
-            "now": moment.strftime("%H:%M"),
-            "due_count": len(due),
-            "due_units": len(units),
-            "ready": bool(
-                settings.push_enabled and moment.strftime("%H:%M") >= settings.push_time_local
-            ),
-            "schedule_note": self.schedule_note(),
-        }
+        return self._push.push_state(now=now)
 
     def push_text(self, *, now: datetime | None = None) -> str | None:
-        """**只渲染**今天的推送正文,不认领、不写 dispatch(D162)。
-
-        为什么与 push_digest 分开:微信常驻进程要"发出去",而网页心跳要"占住
-        这一天的 dispatches 让页面与上下文看得见"。两件事都需要同一段文字,
-        但认领只能有一个入口 —— 所以渲染共用,认领留给 push_digest。
-        """
-        moment = now or self._current_time()
-        settings = self.settings()
-        if not settings.push_enabled:
-            return None
-        if moment.strftime("%H:%M") < settings.push_time_local:
-            return None
-        day = moment.date().isoformat()
-        who = settings.student_name or "孩子"
-        # ⚠️ 必须**按题归并**:按单元铺的话同一道题会在推送里连着出现三四遍(D108)
-        items = self.due_problem_items(today=day, limit=settings.push_daily_limit)
-        head = "📚 " + who + "今天的错题复习"
-        if not items:
-            return head + ":今天没有到期的题,明天见。"
-        lines = [head + "(" + str(len(items)) + " 道,预计 " + str(max(5, len(items) * 3)) + " 分钟):"]
-        for index, item in enumerate(items, start=1):
-            stem = (item["stem_text"] or "").strip().replace("\n", " ")
-            if len(stem) > 28:
-                stem = stem[:28] + "…"
-            names = list(item.get("kp_names") or [])
-            tail = (" · " + "、".join(names)) if names else ""
-            mark = " ⚠️反复错" if item["lapses"] >= 3 else ""
-            lines.append(
-                str(index) + ". 【" + str(item["subject"]) + "】" + (stem or "(图题)")
-                + tail + mark
-            )
-        lines.append("打开错题页逐张过一遍:会了 / 忘了,各点一下就好。")
-        return "\n".join(lines)
+        return self._push.push_text(now=now)
 
     def push_digest(self, *, now: datetime | None = None) -> str | None:
-        """给确定性调度器的入口:到点给出正文,**认领由 Dispatcher 做**。
-
-        ⭐ 它不碰模型,只读库、算日期、拼字符串。"今天推没推过"由 dispatches
-        表的主键抢占回答(重启、并发都不会重发)。
-        """
-        return self.push_text(now=now)
+        return self._push.push_digest(now=now)
 
     def due_problem_items(self, *, today: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
-        """今天到期的题,**按题归并**(一道题一条)。
+        return self._due.due_problem_items(today=today, limit=limit)
 
-        ⭐ 唯一一份"按题归并"的实现(D108):推送正文、错题卷、**都在这里取数** ——
-        按单元铺的话同一道题会印三四遍(用户 2026-10-13 报的就是这个现象)。
-        归并时把同一道题的几个知识点收集成 `kp_names`,答错次数取其中最大的一条。
-        """
-        cap = max(1, int(limit))
-        raw = self.due_items(today=today, limit=max(cap * 6, cap))
-        unique: dict[int, dict[str, Any]] = {}
-        for item in raw:
-            problem_id = int(item["problem_id"])
-            group = unique.get(problem_id)
-            if group is None:
-                group = {**item, "unit_ids": [], "kp_names": []}
-                unique[problem_id] = group
-            group["unit_ids"].append(int(item["unit_id"]))
-            name = str(item.get("knowledge_point") or "").strip()
-            if name and name not in group["kp_names"]:
-                group["kp_names"].append(name)
-            group["lapses"] = max(int(group.get("lapses") or 0), int(item.get("lapses") or 0))
-        return list(unique.values())[:cap]
 
     # -- 产物:错题卷 -------------------------------------------------------
     def _sheet_items(self, *, today: str, cap: int) -> list[dict[str, Any]]:
-        """错题卷的选题:**按题去重**。
+        return self._due.sheet_items(today=today, cap=cap)
 
-        ⚠️ 一道题有几个知识点就有几个单元,直接铺到纸上同一道题会印两遍 ——
-        纸面清单与屏幕上的复习卡不是一回事,这里必须去重(与 D108 同一件事)。
-        """
-        return self.due_problem_items(today=today, limit=cap)
+    # -- Markdown 错题卷(实现搬到 study/publish.py) ------------------------
     def build_review_sheet(
         self,
         *,
@@ -2270,53 +2177,9 @@ class StudyService:
         limit: int | None = None,
         include_answers: bool = True,
     ) -> str:
-        """把今天的复习清单渲染成一份**可打印 / 可发回手机**的错题卷。
-
-        ⚠️ 纯字符串拼装:数字全部来自 SQL,格式固定,**不经过模型**。
-        家长要的是"能打印出来给孩子做",不是"一段漂亮的散文"。
-        """
-        moment = self._current_time()
-        day = today or moment.date().isoformat()
-        settings = self.settings()
-        who = settings.student_name or "孩子"
-        cap = int(limit or settings.push_daily_limit)
-        items = self._sheet_items(today=day, cap=cap)
-        lines = [
-            "# " + who + "的错题卷 · " + day,
-            "",
-            "共 " + str(len(items)) + " 道 · 生成时间 " + moment.strftime("%Y-%m-%d %H:%M")
-            + " · " + self.schedule_note().split("。")[0],
-            "",
-        ]
-        if not items:
-            lines.append("今天没有到期的错题。")
-            return "\n".join(lines)
-        answers: list[str] = []
-        for index, item in enumerate(items, start=1):
-            problem = self.get_problem(int(item["problem_id"]))
-            names = [str(name) for name in problem.knowledge_points]
-            points = ("　[" + "、".join(names) + "]") if names else ""
-            lines.append("## " + str(index) + ". 【" + str(item["subject"]) + "】" + points)
-            lines.append("")
-            stem = (item["stem_text"] or "").strip() or "(图题 —— 见错题照片)"
-            lines.extend("　　" + row for row in stem.splitlines())
-            if item["asset_count"]:
-                lines.append("　　(配图 " + str(item["asset_count"]) + " 张,打开错题页可看)")
-            if problem.audio_handle:
-                # 🔊 听力/听写题的音频是**录入时绑好的**(D107):这里只印句柄,
-                #    绝不重新合成 —— 重做会得到另一段声音,还白花钱。
-                lines.append("　　🔊 " + (problem.audio_label or "音频") + " "
-                             + problem.audio_handle + "(点开就能听)")
-            lines.append("")
-            lines.append("　　答:______________________________________")
-            lines.append("")
-            if include_answers:
-                answer = (problem.answer_text or "").strip() or "(没记答案)"
-                answers.append(str(index) + ". " + answer)
-        if include_answers and answers:
-            lines.extend(["---", "", "## 答案(给孩子做完再看)", ""])
-            lines.extend("　　" + row for row in answers)
-        return "\n".join(lines)
+        return self._sheets.build_review_sheet(
+            today=today, limit=limit, include_answers=include_answers,
+        )
 
     def make_sheet(
         self,
@@ -2325,133 +2188,12 @@ class StudyService:
         limit: int | None = None,
         session_id: str | None = None,
     ) -> dict[str, Any]:
-        """生成错题卷并**登记成产物**(可下载、可发回微信)。"""
-        if self.artifacts is None:
-            raise StudyError("没有接产物层,出不了文件")
-        moment = self._current_time()
-        day = today or moment.date().isoformat()
-        text = self.build_review_sheet(today=day, limit=limit)
-        items = self._sheet_items(
-            today=day, cap=int(limit or self.settings().push_daily_limit)
+        return self._sheets.make_sheet(
+            today=today, limit=limit, session_id=session_id,
         )
-        label = (self.settings().student_name or "孩子") + "的错题卷 " + day
-        artifact = self.artifacts.register_text(
-            text,
-            filename="错题卷-" + day + ".md",
-            label=label,
-            session_id=session_id or "study",
-        )
-        self._emit(
-            "study.sheet.made",
-            {"artifact_id": artifact.id, "date": day, "items": len(items)},
-            key="study.sheet:" + artifact.id,
-        )
-        return {"artifact": artifact.as_dict(), "items": len(items), "date": day, "text": text,
-                "audios": sum(1 for item in items
-                              if self.get_problem(int(item["problem_id"])).audio_handle)}
 
     # -- 产物:单文件 HTML 互动试卷(M14)----------------------------------
-    def _figure_uri(self, asset_id: Any) -> tuple[str, str]:
-        """把裁剪图从素材层读出来内联成 data:。返回 (uri, 说明)。"""
-        if not asset_id or self.media is None:
-            return "", ""
-        try:
-            asset = self.media.get(int(asset_id))
-        except Exception:  # noqa: BLE001 - 图没了不该让整份卷子出不来
-            return "", "图形丢了(素材库里找不到),请打开错题页看原图"
-        try:
-            # ⚠️ 必须走 MediaStore.read_bytes:Asset.path() 用的是全局 MEDIA_DIR,
-            #    在"自定义 root"(测试、多实例)下会读到错的目录 —— 实测踩过。
-            payload = self.media.read_bytes(int(asset_id))
-        except OSError:
-            return "", "图形文件读不出来,请打开错题页看原图"
-        return data_uri(payload, asset.media_type), "图形:原题照片裁剪"
-
-    def _audio_uri(
-        self, artifact_id: Any, spec: dict[str, Any] | None = None
-    ) -> tuple[str, str, str]:
-        """把**绑定在题上**的音频读出来内联成 data:。返回 (uri, 标签, 说明)。
-
-        ⭐ 这里**绝不重新合成**:合成在录入那一刻已经做过一次(见 study/audio.py 模块头)。
-        读不出来必须把原因写出来 —— 一道静默变哑的听力题,家长只会以为孩子不肯听。
-        """
-        info = dict(spec or {})
-        label = str(info.get("label") or "音频")
-        failure = str(info.get("error") or "").strip()
-        if failure:
-            return "", label, label + "没做成:" + failure + " —— 这一题请家长念一遍"
-        wanted = str(artifact_id or "").strip()
-        if not wanted:
-            if info:
-                return "", label, label + "没绑定(录入时没生成)—— 请家长念一遍,或重新识别这道题"
-            return "", "", ""
-        if self.artifacts is None:
-            return "", label, label + "读不出来:现在没有接产物层"
-        try:
-            artifact = self.artifacts.get(wanted)
-            payload = self.artifacts.read_bytes(artifact)
-        except Exception:  # noqa: BLE001 - 音频丢了不该让整份卷子出不来
-            return "", label, label + "丢了(产物库里找不到)—— 重新识别一次这道题就能补回来"
-        if len(payload) > int(config.HTML_INLINE_MAX_AUDIO_BYTES):
-            return "", label, (label + "太大(" + str(round(len(payload) / 1024))
-                                  + "KB),没内联进页面 —— 请到「素材」页打开它")
-        caption = describe_audio(info) or label
-        return data_uri(payload, artifact.media_type), label, caption + " · 点下面的播放器听(打印版没有声音)"
-
-    def _receipt_for_artifact(
-        self,
-        artifact: Any,
-        *,
-        name: str,
-        label: str,
-        session_id: str | None = None,
-    ) -> int:
-        """给产物写一条 **artifact 域**的回执 —— 微信就是靠它把文件真的发给用户。
-
-        ⚠️ 没有回执 = 用户收不到文件(桥接层只认回执里的 artifact_id)。
-        回执写失败**不许**把出卷判成失败:文件已经在盘上了。
-
-        ⚠️ `session_id` 必须是**发起这次出卷的会话**(member:<id> / web / CLI)。
-        以前这里写死 "study",而桥接层在 2026-10-18 改成按会话取回执之后,
-        微信里出的卷子就永远进不了 `_outbound_files` —— 文件在服务器上,人手里没有。
-        默认仍退回 "study",保住网页/CLI 的旧行为。
-        """
-        if self.receipts is None:
-            return 0
-        try:
-            receipt_id = self.receipts.record(
-                kind="artifact.file",
-                domain=DOMAIN_ARTIFACT,
-                label=label,
-                detail={"artifact_id": artifact.id, "name": name, "bytes": artifact.byte_size},
-                undo_plan={
-                    "type": "artifact",
-                    "artifact_id": artifact.id,
-                    "name": name,
-                    "existed": False,
-                    "path": str(self.artifacts.path_of(artifact)) if self.artifacts else "",
-                },
-                actor="agent",
-                session_id=session_id or "study",
-            )
-            self.receipts.conn.commit()
-            return int(receipt_id or 0)
-        except Exception:  # noqa: BLE001 - 留痕失败不该让"卷子已经出好了"变成失败
-            return 0
-
-    def _answer_note(self, status: str, student_answer: str, answer: str) -> str:
-        """把"为什么这题不能当标准答案"说清楚。⚠️ 不给结论,只摆事实。"""
-        flag = str(status or "").strip().lower()
-        if flag == "conflict":
-            mine = (answer or "").strip() or "(空)"
-            theirs = (student_answer or "").strip() or "(空)"
-            return ("三方不一致:照片上孩子的作答是「" + theirs[:60] + "」,"
-                    "这里给的是「" + mine[:60] + "」—— 先核对,再当标准答案用。")
-        if flag == "incomplete":
-            return ("题干或图形不全(照片可能没拍全),模型给不出可靠答案 —— "
-                    "补拍或补齐题干后再识别一次。")
-        return ""
-
+    # -- 卷面模型装配(实现搬到 study/sheet_model.py) -----------------------
     def build_sheet_model(
         self,
         *,
@@ -2463,136 +2205,12 @@ class StudyService:
         extra_notes: Sequence[str] | None = None,
         with_items: bool = True,
     ) -> SheetModel:
-        """把今天到期的错题装配成一份**卷面数据**。⭐ 全程不调模型。
-
-        `with_items=False` 用于纯听写页:那份页面只要音频,不该顺带把错题也印上去。
-        """
-        moment = self._current_time()
-        day = today or moment.date().isoformat()
-        settings = self.settings()
-        who = settings.student_name or "孩子"
-        cap = int(limit or settings.push_daily_limit)
-        rows = self._sheet_rows(today=day, cap=cap) if with_items else []
-        items: list[SheetProblem] = []
-        for index, row in enumerate(rows, start=1):
-            uri, figure_note = self._figure_uri(row.get("figure_asset_id"))
-            try:
-                spec = json.loads(row.get("figure_spec") or "{}")
-            except Exception:  # noqa: BLE001
-                spec = {}
-            figure_svg = str(spec.get("svg") or "")
-            if figure_svg:
-                figure_note = "图形:按题目参数重绘"
-                if spec.get("needs_check"):
-                    figure_note += "(模型说原照片上可能没框全,下面可对照原图)"
-            # ⚠️ 只在"**本来该有图**"时才提示:裁过的图丢了、或识别说这题有图却没裁出来。
-            #    有照片不等于有图形(实测:锯木头那道题的照片里根本没有图形),
-            #    对那种题每次都喊"没裁出图形"是把噪声当提醒 —— 用户会很快学会无视它。
-            source = str(row.get("figure_source") or "").strip().lower()
-            if not uri and not figure_note and source in ("crop", "svg"):
-                figure_note = "这道题有图形,但这次没取到 —— 打开错题页看原图"
-            if uri and not figure_svg:
-                turned = int(spec.get("rotation_applied") or 0)
-                if turned:
-                    # ⚠️ 旋转是这套流程里最不可靠的一环(实测模型报 270、正确答案是 90),
-                    #    所以**把它写在图上**:摆反了一眼就能看出来,而不是悄悄印一张倒着的图
-                    figure_note += "(照片是横躺的,已顺时针摆正 " + str(turned) + "° —— 摆反了点开原图核对)"
-            # 🔊 声音:听力/听写题的音频**在录入时就做好并绑在题上**了(见 study/audio.py),
-            #    出卷这里只是把产物读出来内联 —— 不调模型、不重新合成,所以每次都是同一段。
-            audio_uri, audio_label, audio_note = self._audio_uri(
-                row.get("audio_artifact_id"), row.get("audio")
-            )
-            status = str(row.get("answer_status") or "").strip().lower()
-            answer = str(row.get("answer_text") or "").strip()
-            student = str(row.get("student_answer") or "").strip()
-            items.append(
-                SheetProblem(
-                    index=index,
-                    subject=str(row.get("subject") or "其他"),
-                    stem=str(row.get("stem_text") or "").strip() or "(图题 —— 见下方图形)",
-                    kps=[str(name) for name in (row.get("kp_names") or [])],
-                    answer=answer,
-                    steps=steps_from_raw(row.get("solution_steps")),
-                    answer_source=str(row.get("answer_source") or ""),
-                    answer_status=status,
-                    answer_label=label_for(str(row.get("answer_source") or ""), status),
-                    student_answer=student,
-                    figure_uri=uri,
-                    figure_svg=figure_svg,
-                    figure_note=figure_note,
-                    audio_uri=audio_uri,
-                    audio_label=audio_label,
-                    audio_note=audio_note,
-                    conflict_note=self._answer_note(status, student, answer),
-                    unit_ids=[int(value) for value in (row.get("unit_ids") or [])],
-                )
-            )
-        audio_uri = ""
-        note = audio_note
-        if audio is not None and getattr(audio, "ok", False):
-            audio_uri = data_uri(bytes(audio.data), audio.media_type)
-            bits = [str(getattr(audio, "provider", "")), str(getattr(audio, "voice", ""))]
-            note = audio_note or ("发声:" + " / ".join(item for item in bits if item)
-                                  + " · " + ("%.0f" % float(getattr(audio, "seconds", 0))) + " 秒")
-            for item in getattr(audio, "notes", []) or []:
-                if item:
-                    note += " · " + str(item)
-        return SheetModel(
-            who=who, day=day, minutes=estimate_minutes(len(items)), items=items,
-            generated_at=moment.strftime("%Y-%m-%d %H:%M"),
-            dictation_words=[str(item) for item in (dictation_words or [])],
-            audio_uri=audio_uri, audio_note=note,
-            extra_notes=[str(item) for item in (extra_notes or [])],
+        return self._sheet_models.build(
+            today=today, limit=limit, dictation_words=dictation_words, audio=audio,
+            audio_note=audio_note, extra_notes=extra_notes, with_items=with_items,
         )
 
-    def _sheet_rows(self, *, today: str, cap: int) -> list[dict[str, Any]]:
-        """卷面用的一行一题(带 M14 的新列 + 知识点 + 复习单元 id)。
-
-        ⚠️ 与 _sheet_items 同一口径:**按题去重**,不是按复习单元 ——
-        一道题有几个知识点就有几个单元,直接铺到纸上同一道题会印两遍。
-        """
-        picked = self._sheet_items(today=today, cap=cap)
-        rows: list[dict[str, Any]] = []
-        for item in picked:
-            problem_id = int(item["problem_id"])
-            row = self.conn.execute(
-                "SELECT id, subject, stem_text, answer_text, student_answer, answer_source,"
-                " answer_status, solution_steps, asset_ids, figure_asset_id, figure_source,"
-                " figure_spec, audio_artifact_id, audio_spec"
-                " FROM app_problems WHERE id = ?",
-                (problem_id,),
-            ).fetchone()
-            if row is None:
-                continue
-            names = [
-                str(value["name"])
-                for value in self.conn.execute(
-                    "SELECT k.name FROM app_problem_kps pk"
-                    " JOIN app_knowledge_points k ON k.id = pk.kp_id"
-                    " WHERE pk.problem_id = ? ORDER BY pk.kp_id",
-                    (problem_id,),
-                ).fetchall()
-            ]
-            units = [
-                int(value["id"])
-                for value in self.conn.execute(
-                    "SELECT id FROM app_review_units WHERE problem_id = ? AND suspended = 0"
-                    " ORDER BY ord",
-                    (problem_id,),
-                ).fetchall()
-            ]
-            payload = dict(row)
-            payload["kp_names"] = names
-            payload["unit_ids"] = units
-            try:
-                payload["asset_ids"] = json.loads(row["asset_ids"] or "[]")
-            except Exception:  # noqa: BLE001
-                payload["asset_ids"] = []
-            payload["audio"] = spec_of(row["audio_spec"])
-            payload["audio_artifact_id"] = row["audio_artifact_id"]
-            rows.append(payload)
-        return rows
-
+    # -- 试卷/听写页发布(实现搬到 study/publish.py) -------------------------
     def make_sheet_html(
         self,
         *,
@@ -2606,69 +2224,11 @@ class StudyService:
         session_id: str | None = None,
         **audio_kwargs: Any,
     ) -> dict[str, Any]:
-        """出一份**单文件**互动错题卷(HTML)。图片与音频全部内联,双击就能打开。
-
-        ⭐ 出卷这一步不调模型;只有"要带听写"时才会去要音频(而且按内容哈希缓存)。
-        """
-        if self.artifacts is None:
-            raise StudyError("没有接产物层,出不了文件")
-        moment = self._current_time()
-        day = today or moment.date().isoformat()
-        audio = None
-        words: list[str] = []
-        if dictation_words:
-            from ..study.tts import TtsEngine, parse_words
-
-            words = parse_words(dictation_words)
-            if words:
-                audio = TtsEngine(**audio_kwargs).build_dictation(
-                    words, title=title, repeat=repeat, gap_s=gap_s,
-                )
-        model = self.build_sheet_model(
-            today=day, limit=limit, dictation_words=words, audio=audio,
+        return self._sheets.make_sheet_html(
+            today=today, limit=limit, dictation_words=dictation_words,
+            title=title, repeat=repeat, gap_s=gap_s, filename=filename,
+            session_id=session_id, **audio_kwargs,
         )
-        html = render_sheet_html(model)
-        label = model.who + "的错题卷 " + day
-        session = session_id or "study"
-        artifact = self.artifacts.register_bytes(
-            html.encode("utf-8"),
-            filename=filename or ("错题卷-" + day + ".html"),
-            label=label,
-            kind=KIND_HTML,
-            session_id=session,
-            meta={
-                "template_version": model.template_version,
-                "items": len(model.items),
-                "date": day,
-                "dictation": len(words),
-            },
-        )
-        # ⭐ 产物回执必须落在 **artifact 域**:桥接层就是靠它认领"这一轮写出来的文件"
-        #    (见 bridge._outbound_files),微信那头才会把整份卷子当**文件**发出去。
-        #    ⚠️ 少了这一步的后果实测过:卷子在服务器上好好的,用户手里什么都没有。
-        deliver = filename or ("错题卷-" + day + ".html")
-        receipt_id = self._receipt_for_artifact(
-            artifact, name=deliver, label="错题卷:" + day, session_id=session,
-        )
-        self._emit(
-            "study.sheet.html",
-            {"artifact_id": artifact.id, "date": day, "items": len(model.items),
-             "dictation": len(words)},
-            key="study.sheet.html:" + artifact.id,
-        )
-        return {
-            "artifact": artifact.as_dict(),
-            "items": len(model.items),
-            "date": day,
-            "html": html,
-            "model": model.as_dict(),
-            #: 绑定在题目上的音频段数(听力/听写题,录入时已生成)—— 与整页听写段是两回事
-            "problem_audios": sum(1 for item in model.items if item.audio_uri),
-            "audio": None if audio is None else audio.as_dict(),
-            #: 有没有写出发文件回执。只有渠道接回执层时才为 True;工具层据此决定
-            #: 能不能说“文件发你了”,不许再无条件地骗用户。
-            "delivered": bool(receipt_id),
-        }
 
     def make_dictation_sheet(
         self,
@@ -2681,77 +2241,10 @@ class StudyService:
         session_id: str | None = None,
         **audio_kwargs: Any,
     ) -> dict[str, Any]:
-        """只出一份**听写页**(带音频的 HTML)+ 音频本体(可单独发微信)。"""
-        if self.artifacts is None:
-            raise StudyError("没有接产物层,出不了文件")
-        from ..study.tts import TtsEngine, parse_words
-
-        clean = parse_words(words)
-        if not clean:
-            raise StudyError("词表是空的 —— 例如 --dictation 乌鸦,跳舞,清晨")
-        audio = TtsEngine(**audio_kwargs).build_dictation(
-            clean, title=title, repeat=repeat, gap_s=gap_s,
+        return self._sheets.make_dictation_sheet(
+            words, title=title, repeat=repeat, gap_s=gap_s,
+            filename=filename, session_id=session_id, **audio_kwargs,
         )
-        if not audio.ok:
-            raise StudyError("发声失败:" + (audio.error or "未知原因"))
-        moment = self._current_time()
-        day = moment.date().isoformat()
-        model = self.build_sheet_model(
-            today=day, with_items=False, dictation_words=clean, audio=audio,
-            extra_notes=[
-                "这是一份听写页:点上面的播放器,它会读一遍、停一下、再读一遍。",
-                "听写完把纸拍照发回微信,错的词会自动进错题本。",
-            ],
-        )
-        model.title = model.who + "的" + title + " " + day
-        html = render_sheet_html(model)
-        suffix = ".mp3" if audio.media_type == "audio/mpeg" else ".wav"
-        session = session_id or "study"
-        audio_artifact = self.artifacts.register_bytes(
-            bytes(audio.data),
-            filename=(title + "-" + day + suffix),
-            label=model.who + "的" + title + "音频 " + day,
-            kind=KIND_FILE,
-            session_id=session,
-            meta={"provider": audio.provider, "voice": audio.voice,
-                  "seconds": round(audio.seconds, 2), "words": clean},
-        )
-        page_artifact = self.artifacts.register_bytes(
-            html.encode("utf-8"),
-            filename=filename or (title + "-" + day + ".html"),
-            label=model.title,
-            kind=KIND_HTML,
-            session_id=session,
-            meta={"template_version": model.template_version, "words": clean,
-                  "audio_artifact": audio_artifact.id},
-        )
-        # 听写页与音频都写回执:微信那头会把这两样都当**文件**发出去(见 D110)
-        page_receipt = self._receipt_for_artifact(
-            page_artifact,
-            name=(filename or (title + "-" + day + ".html")),
-            label="听写页:" + title + " " + day,
-            session_id=session,
-        )
-        self._receipt_for_artifact(
-            audio_artifact,
-            name=(title + "-" + day + suffix),
-            label="听写音频:" + title + " " + day,
-            session_id=session,
-        )
-        self._emit(
-            "study.dictation.made",
-            {"artifact_id": page_artifact.id, "audio_artifact": audio_artifact.id,
-             "words": len(clean), "provider": audio.provider},
-            key="study.dictation:" + page_artifact.id,
-        )
-        return {
-            "artifact": page_artifact.as_dict(),
-            "audio_artifact": audio_artifact.as_dict(),
-            "words": clean,
-            "audio": audio.as_dict(),
-            "html": html,
-            "delivered": bool(page_receipt),
-        }
 
     def review_history(self, unit_id: int, *, limit: int = 20) -> list[dict[str, Any]]:
         rows = self.conn.execute(

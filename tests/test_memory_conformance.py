@@ -151,14 +151,14 @@ class BaseStrengthCase(StoreFixture):
 # P1-2 敏感事实不进对话(设计深化 §3.5 / §3.8 / §4.2)
 # ==========================================================================
 class ConfidentialCase(StoreFixture):
-    SECRET = "用户的家庭住址是示例市示例区示例路100号"
+    SECRET = "用户的家庭住址是上海市徐汇区漕溪北路100号"
 
     def test_confidential_fact_never_reaches_the_memory_block(self) -> None:
         self.store.add_fact(self.SECRET, fact_type="identity", confidential=True)
         block = build_memory_block(
             facts=self.store.active_facts(), summaries=[], status="hit", now_text=""
         )
-        self.assertNotIn("示例路", block, "标了敏感的内容不许进提示词")
+        self.assertNotIn("漕溪北路", block, "标了敏感的内容不许进提示词")
         self.assertIn(config.SECRET_PLACEHOLDER, block)
         self.assertIn("#1", block, "编号要留着 —— memory_correct 还得用它")
 
@@ -174,7 +174,7 @@ class ConfidentialCase(StoreFixture):
         session = self.new_session()
         payload = await session._handle_summary_pool({"query": "住址"})
         self.assertTrue(payload["facts"])
-        self.assertTrue(all("示例路" not in item for item in payload["facts"]))
+        self.assertTrue(all("漕溪北路" not in item for item in payload["facts"]))
         self.assertIn(config.SECRET_PLACEHOLDER, payload["facts"][0])
 
     async def test_memory_tools_mask_confidential_content(self) -> None:

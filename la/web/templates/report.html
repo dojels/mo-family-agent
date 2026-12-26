@@ -81,7 +81,7 @@
           <th class="num">命中</th>
           <th class="num">未命中</th>
           <th class="num">命中率</th>
-          <th class="num">输出 token</th>
+          <th class="num">输出 token(含思考)</th>
           <th class="num">联网(搜/抓)</th>
           <th class="num">≈花费</th>
         </tr>
@@ -117,6 +117,48 @@
     </table>
     </div>
   </section>
+
+  {# ---------------------------------------------------------------- 按来源 #}
+  {% if view.report_sources %}
+  <section class="card">
+    <h2>钱花在哪一类调用上(按来源)</h2>
+    <details class="about">
+      <summary>这张表回答什么</summary>
+      <div class="about-body">
+        <p>以前只有<strong>主对话</strong>记 token 账:看图、拍题识别、解题、记忆摘要、
+          子代理、事实裁决这些调用同样花钱,却一条都不记 —— 所以报表会比真实账单低一截。</p>
+        <p>D195 起每次调用都带 <code>source</code>:这张表就是按它分组的。
+          「未标注」是 D195 之前的旧账,没有来源可查,<strong>不含在主对话里</strong>。</p>
+        <p><strong>输出 token 已经包含思考</strong> —— completion_tokens 本身含
+          reasoning_tokens(官方口径),两列<strong>不相加</strong>;「其中思考」只是明细。</p>
+      </div>
+    </details>
+    <div class="report-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>来源</th>
+            <th class="num">调用</th>
+            <th class="num">输入 token</th>
+            <th class="num">输出 token(含思考)</th>
+            <th class="num">其中思考</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for item in view.report_sources %}
+          <tr>
+            <td>{{ item.label }}</td>
+            <td class="num">{{ item.calls }}</td>
+            <td class="num">{{ "{:,}".format(item.prompt_tokens) }}</td>
+            <td class="num">{{ "{:,}".format(item.completion_tokens) }}</td>
+            <td class="num">{{ "{:,}".format(item.reasoning_tokens) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
 
   {# ---------------------------------------------------------------- 工具 #}
   <section class="card">

@@ -197,6 +197,8 @@ class LLMClient(Protocol):
         model: str | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
         reasoning_effort: str | None = None,
+        usage_source: str | None = None,
+        usage_meta: dict[str, Any] | None = None,
     ) -> ChatResult: ...
 
 
@@ -210,6 +212,10 @@ class DeepSeekClient:
     timeout_s: float = 120.0
     max_retries: int = 3
     reasoning_effort: str | None = "high"
+    #: D195:调用结束后把用量交给账本的钩子(Session 构造时挂上)。
+    #: ⚠️ 只有显式传了 `usage_source` 的调用才会触发 —— 主循环/补一轮仍走
+    #:    它们自己的 store.append,不会因为挂了钩子被记成两笔。
+    usage_sink: Callable[[Usage, dict[str, Any]], None] | None = None
 
     async def chat(
         self,
@@ -222,6 +228,8 @@ class DeepSeekClient:
         model: str | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
         reasoning_effort: str | None = None,
+        usage_source: str | None = None,
+        usage_meta: dict[str, Any] | None = None,
     ) -> ChatResult:
         """⭐ reasoning_effort: 这一次调用的思考强度覆盖。
 
@@ -276,7 +284,7 @@ class DeepSeekClient:
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
-                return await self._stream_once(payload, on_delta, on_reasoning)
+                result = await self._stream_once(payload, on_delta, on_reasoning)
             except LLMTransportError as exc:
                 last_error = exc
                 if attempt >= self.max_retries:
@@ -291,7 +299,36 @@ class DeepSeekClient:
                 # 指数退避 + 抖动,避免重试风暴
                 delay = min(8.0, 0.5 * (2 ** attempt)) * (0.5 + random.random() / 2)
                 await asyncio.sleep(delay)
+                continue
+            self._report_usage(result, usage_source, usage_meta)
+            return result
         raise LLMTransportError(f"重试 {self.max_retries} 次后仍失败: {last_error}")
+
+    def _report_usage(
+        self,
+        result: ChatResult,
+        source: str | None,
+        meta: dict[str, Any] | None,
+    ) -> None:
+        """把一次成功调用的用量交给账本(D195)。
+
+        ⚠️ 只有显式给了 `usage_source` 才记:主循环与补一轮有自己的写法(带 step),
+           这里再记一笔就成了双份。失败只吞掉自己 —— 观测不该影响回答。
+        """
+        sink = self.usage_sink
+        if sink is None or source is None:
+            return
+        payload: dict[str, Any] = {
+            "source": source,
+            "model": result.model,
+            "finish_reason": result.finish_reason,
+        }
+        if meta:
+            payload.update(meta)
+        try:
+            sink(result.usage, payload)
+        except Exception:  # noqa: BLE001 - 记账失败不影响这次调用
+            pass
 
     async def _stream_once(
         self,

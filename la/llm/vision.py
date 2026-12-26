@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
 from .. import config
+from .usage_ledger import SOURCE_INTAKE, SOURCE_VISION
 
 # 与 schemas/study.py 的 SUBJECTS 同一份口径(不在这里另抄一套学科名)
 from ..domain.schemas.study import SUBJECTS
@@ -39,6 +40,10 @@ MAX_KP_COUNT = 4
 MAX_KP_CHARS = 40
 MAX_RAW_CHARS = 8000       # 原始回复留档的上限(排错用,不是事实源)
 
+#: 非题目图片的归类。⚠️ **不猜**:模型没给 / 给了不认识的值 -> other。
+#: 它只用于"交接时怎么称呼这张图",不参与任何判断(判错题的是 is_problem)。
+IMAGE_KINDS = ("document", "photo", "screenshot", "chat", "other")
+
 PROMPT_TEMPLATE = """你是错题本的录入助手。用户给的是学生做错的题目照片(试卷、作业本或练习册)。
 
 ⚠️ 最重要的一条:**照片上写着的答案不是标准答案** —— 那多半是孩子做错的作答,
@@ -46,8 +51,13 @@ PROMPT_TEMPLATE = """你是错题本的录入助手。用户给的是学生做�
    孩子写的东西当成"正确答案"(解题是下一趟的事,那一趟看不到孩子写的东西)。
 
 要求:
-1. **先判断这是不是题目**。是题目就照下面填;不是(风景照、聊天截图、无关书页、
-   二维码……)就只回 is_problem=false,并在 reason 里用一句话说明你看到了什么。
+1. **先判断这是不是题目**。是题目就照下面填;不是(文档/书页、发票、体检单、
+   聊天截图、风景照、二维码……)就只回 is_problem=false,并给两个字段:
+   * kind 从 document / photo / screenshot / chat / other 里选一个;
+   * reason 用 2-3 句话说明**这是什么、上面有什么关键内容**(照实写,看不清就说看不清)。
+   ⚠️ 这段话会原样交给用户和下一个环节,所以直接讲图,**不要**写"这不是题目 / 不是作业 /
+   不是试题 / 不用录进错题本"这类话(那只是错题本的视角,用户发这张图未必是为了录题);
+   能看出是某种表格/单据/标准/章节的,把它的名称和用途写清楚。
 2. 一张照片里可能有 1 到 4 道**互不相同**的题目。每道题输出一个对象;只有一道就只输出一个。
 3. subject 只能从这些里选(必须原样返回其中一个):{subjects}
 4. knowledge_points:每道题给 1 到 3 个**最小粒度**的知识点,用教材/考纲里的说法
@@ -71,7 +81,7 @@ PROMPT_TEMPLATE = """你是错题本的录入助手。用户给的是学生做�
 9. rotation_degrees:照片里的文字**顺时针**转多少度才是正的(只能填 0/90/180/270)。
 10. confidence 是 0 到 1 的小数,表示你对这道题识别结果的把握。
 11. 只输出 JSON,不要任何解释、不要代码块标记。格式:
-{{"is_problem":true,"reason":"","problems":[{{"subject":"数学","grade":"","stem_text":"","student_answer":"","teacher_answer":"","figure":{{"present":false,"kind":"","description":"","bbox":[0,0,0,0]}},"rotation_degrees":0,"explanation":"","knowledge_points":[""],"confidence":0.9,"source":""}}]}}"""
+{{"is_problem":true,"kind":"problem","reason":"","problems":[{{"subject":"数学","grade":"","stem_text":"","student_answer":"","teacher_answer":"","figure":{{"present":false,"kind":"","description":"","bbox":[0,0,0,0]}},"rotation_degrees":0,"explanation":"","knowledge_points":[""],"confidence":0.9,"source":""}}]}}"""
 
 SOLVE_HINT = """
 12. (可选)照片上有**解析文字**时,可以抄进 explanation;没有就留空。
@@ -134,7 +144,11 @@ class RecognitionResult:
     #: 模型对"这是不是题目照片"的判断。⚠️ 它与"认出几道题"是**两件事**:
     #: 一只猫 = is_problem 假且 problems 空;一张拍糊了的题目 = 都是空 + error 有话说。
     is_problem: bool = False
-    #: 不是题目时,模型用一句话说明它看到了什么(直接给用户看,不加工)
+    #: 这张图**是什么**(不是题目时才用得上):document / photo / screenshot / chat / other。
+    #: ⭐ 2026-12-01 起它决定"交给谁":不是题目也要说清是什么,才轮得到对话去接手
+    #:   (以前只有一句"不是题目",下游除了留档没别的可做,见 D189)。
+    kind: str = ""
+    #: 不是题目时,模型用 2-3 句话说明它看到了什么(直接给用户看,不加工)
     reason: str = ""
     #: 模型**真的回了一段能解析的 JSON**。用来区分两件完全不同的事:
     #: "它看过并判断这不是题目"(parsed=True) vs "压根没调通/没解析出来"(parsed=False)。
@@ -225,6 +239,19 @@ def _text(value: Any, limit: int) -> str:
     if isinstance(value, (list, tuple)):
         value = " ".join(str(item) for item in value)
     return " ".join(str(value).split())[:limit]
+
+
+def normalize_kind(value: Any) -> str:
+    """非题目图片的归类,必须是闭集里的一员。
+
+    ⚠️ 判据只有一条:**不猜**。模型没给、给了不认识的说法(比如"表格""标准文档"),
+    一律回 other —— 这个字段只决定交接时怎么称呼这张图,不值得为它做模糊匹配。
+    """
+    text = _text(value, 20).lower()
+    for name in IMAGE_KINDS:
+        if text == name:
+            return name
+    return "other"
 
 
 def normalize_subject(value: Any, *, subjects: Sequence[str] = SUBJECTS) -> str:
@@ -394,6 +421,7 @@ def parse_full_response(
         problems=problems,
         raw=text[:MAX_RAW_CHARS],
         is_problem=is_problem,
+        kind=normalize_kind(loaded.get("kind")),
         reason=_text(loaded.get("reason"), 200),
         parsed=True,
     )
@@ -422,7 +450,8 @@ async def recognize_image(
     prompt = build_prompt(subjects=subjects, known_points=known_points, solve=solve)
     messages = build_messages(image, media_type, prompt=prompt)
     try:
-        result = await client.chat(messages, model=model)
+        # D195:认图也要记账 —— 它带一张图,是这一周里最贵的一类"没记的账"。
+        result = await client.chat(messages, model=model, usage_source=SOURCE_INTAKE)
     except Exception as exc:  # 网络 / 鉴权 / 超时 / 额度,一律降级
         return RecognitionResult(error=type(exc).__name__ + ": " + str(exc)[:200])
     text = str(getattr(result, "text", "") or "")
@@ -493,7 +522,8 @@ async def describe_image(
         return "这张图是空的,看不了。"
     messages = build_messages(image, media_type, prompt=build_describe_prompt(question))
     try:
-        result = await client.chat(messages, model=model)
+        # D195:image_view / page_view 的看图调用同样记账(以前一条都不记)。
+        result = await client.chat(messages, model=model, usage_source=SOURCE_VISION)
     except Exception as exc:  # noqa: BLE001 - 看不了图不该让整轮对话崩掉
         return "看图失败(" + type(exc).__name__ + "):" + str(exc)[:160]
     text = str(getattr(result, "text", "") or "").strip()
@@ -612,7 +642,7 @@ async def probe_answers(
         prompt += "\n\n题干:" + str(stem).strip()[:MAX_STEM_CHARS]
     messages = build_messages(image, media_type, prompt=prompt)
     try:
-        result = await client.chat(messages, model=model)
+        result = await client.chat(messages, model=model, usage_source=SOURCE_INTAKE)
     except Exception as exc:  # noqa: BLE001
         return {"error": type(exc).__name__ + ": " + str(exc)[:160]}
     return parse_answer_probe(str(getattr(result, "text", "") or ""))
@@ -734,7 +764,9 @@ async def verify_figure(
             },
         })
     try:
-        result = await client.chat([{"role": "user", "content": blocks}], model=model)
+        result = await client.chat(
+            [{"role": "user", "content": blocks}], model=model, usage_source=SOURCE_INTAKE,
+        )
     except Exception as exc:  # noqa: BLE001
         return {"error": type(exc).__name__ + ": " + str(exc)[:160]}
     return parse_verify(str(getattr(result, "text", "") or ""))
@@ -773,7 +805,7 @@ async def ask_figure_params(
         prompt += "\n\n题干:" + str(stem).strip()[:MAX_STEM_CHARS]
     messages = build_messages(image, media_type, prompt=prompt)
     try:
-        result = await client.chat(messages, model=model)
+        result = await client.chat(messages, model=model, usage_source=SOURCE_INTAKE)
     except Exception:  # noqa: BLE001 - 问不到参数就退回裁剪,不是错误
         return {}
     loaded = extract_json(str(getattr(result, "text", "") or ""))
@@ -826,7 +858,7 @@ async def ask_audio_text(
         prompt += "\n\n题干:" + str(stem).strip()[:MAX_STEM_CHARS]
     messages = build_messages(image, media_type, prompt=prompt)
     try:
-        result = await client.chat(messages, model=model)
+        result = await client.chat(messages, model=model, usage_source=SOURCE_INTAKE)
     except Exception:  # noqa: BLE001 - 问不到原文就如实说"这道题会是哑的",不是崩溃
         return {}
     loaded = extract_json(str(getattr(result, "text", "") or ""))

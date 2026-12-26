@@ -29,6 +29,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
+from ...llm.usage_ledger import SOURCE_SOLVE
+
 #: 三方对照的四种取值(与 app_problems.answer_status 同一口径)
 STATUS_AGREED = "agreed"
 STATUS_CONFLICT = "conflict"
@@ -169,7 +171,8 @@ async def solve_problem(
     else:
         messages.append({"role": "user", "content": prompt})
     try:
-        result = await client.chat(messages, model=model)
+        # D195:解题是**第二次**带图的调用(第一次是识别),以前两条都不记账。
+        result = await client.chat(messages, model=model, usage_source=SOURCE_SOLVE)
     except Exception as exc:  # noqa: BLE001 - 解不出来不该让整条链路断掉
         return Solution(error=type(exc).__name__ + ": " + str(exc)[:160])
     outcome = parse_solution(str(getattr(result, "text", "") or ""))

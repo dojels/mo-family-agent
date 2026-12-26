@@ -42,6 +42,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .. import config
+from ..llm.usage_ledger import SOURCE_ORDER, source_label
 
 #: 时段粒度(白名单。认不出来的一律回「按天」—— 与轨迹页的 tab 收敛同一条纪律)
 PERIOD_DAY = "day"
@@ -164,6 +165,22 @@ class MetricRow:
 
 
 @dataclass
+class SourceRow:
+    """一种调用来源(主对话 / 看图 / 摘要 …)的一行账 —— D195 起才分得开。
+
+    ⚠️ 输出 token **已经包含思考**(completion_tokens 本身含 reasoning_tokens),
+       这里的 `completion_tokens` 不再加 `reasoning_tokens`,只是把明细单列。
+    """
+
+    key: str
+    label: str
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
+
+
+@dataclass
 class PeriodRow:
     """一个时段(一天 / 一周 / 一月 / 一年)的一行账。"""
 
@@ -175,6 +192,8 @@ class PeriodRow:
     calls: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    #: 输出里的思考部分(已包含在 completion_tokens 里,只作明细,别相加)。
+    reasoning_tokens: int = 0
     cache_hit_tokens: int = 0
     cache_miss_tokens: int = 0
     usage_calls: int = 0
@@ -241,6 +260,9 @@ class UsageReport:
     internal_tools: list[ItemRow] = field(default_factory=list)
     metric_rows: list[MetricRow] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    #: D195:按来源分开的账(主对话 / 看图 / 拍题 / 摘要 / 子代理 / 事实裁决)。
+    #: 旧账没有 source 字段 -> 归到"未标注",不假装它是主对话。
+    sources: list[SourceRow] = field(default_factory=list)
     usage_available: bool = False
     #: 当前注册表里有多少个工具(0 = 这一次没读到注册表,页面要如实说)
     catalog_size: int = 0
@@ -500,6 +522,7 @@ def build_usage_report(
     tool_calls: Counter = Counter()
     internal_calls: Counter = Counter()
     skill_calls: Counter = Counter()
+    by_source: dict[str, SourceRow] = {}
 
     end_text = _fmt(last_day + timedelta(days=1))
     for event in _load_events(conn, _fmt(first_day), end_text):
@@ -527,15 +550,27 @@ def build_usage_report(
                 completion_tokens=completion,
                 hit_tokens=hit, miss_tokens=miss, tier=tier,
             )
+            reasoning = _int(data.get("reasoning_tokens"))
             for item in targets:
                 item.calls += 1
                 item.usage_calls += 1
                 item.prompt_tokens += _int(data.get("prompt_tokens"))
                 item.completion_tokens += completion
+                item.reasoning_tokens += reasoning
                 item.cache_hit_tokens += hit
                 item.cache_miss_tokens += miss
                 item.cost_tokens += spend
                 item.cost_plain += plain
+            # D195:同一条事件也记到它自己的来源上 —— 报表要能回答"钱花在哪一类调用上"。
+            key = str(data.get("source") or "")
+            source = by_source.get(key)
+            if source is None:
+                source = SourceRow(key=key, label=source_label(key))
+                by_source[key] = source
+            source.calls += 1
+            source.prompt_tokens += _int(data.get("prompt_tokens"))
+            source.completion_tokens += completion
+            source.reasoning_tokens += reasoning
         elif kind == "web/usage":
             # 官方口径:只有"成功且产生结果"的请求才计费 —— 记账那一层已经把
             # billable 判好了,这里**只认它**,不自己再推一遍。
@@ -591,6 +626,11 @@ def build_usage_report(
     report.never_called = sorted(item.name for item in report.tools if not item.calls)
     report.skills = _item_rows(skill_calls, limit=item_limit)
     report.internal_tools = _item_rows(internal_calls, limit=item_limit)
+    # 来源按固定顺序列(主对话在最前),不认识的来源排最后、原样显示。
+    rank = {key: index for index, key in enumerate((*SOURCE_ORDER, ""))}
+    report.sources = sorted(
+        by_source.values(), key=lambda item: (rank.get(item.key, len(rank)), item.key),
+    )
     report.usage_available, report.usage_first_at, report.usage_months = _coverage(conn)
     report.metric_rows = _metric_rows(totals, first_day, last_day)
     report.notes = _notes(report, wanted, item_limit)
@@ -652,6 +692,23 @@ def _notes(report: UsageReport, period: str, item_limit: int) -> list[str]:
         notes.append(
             "token 账从 " + report.usage_first_at + " 起才有(D136 之前不落盘);"
             "更早的对话只数得到轮次与工具调用。"
+        )
+    # ⭐ D195:输出里含思考这件事必须写在页面上 —— 否则很容易被当成"统计少了"。
+    if report.totals.reasoning_tokens:
+        completion = max(1, report.totals.completion_tokens)
+        share = report.totals.reasoning_tokens * 100.0 / completion
+        notes.append(
+            "输出 token **已经包含思考**:这一段的输出 %d 里,思考占 %d(%.1f%%)。"
+            "completion_tokens 本身含 reasoning_tokens,两列**不相加**(官方口径;"
+            "实机核过:completion=77、思考=64、正文≈13)。"
+            % (report.totals.completion_tokens, report.totals.reasoning_tokens, share)
+        )
+    # 旧账没有 source 字段 —— 如实说有多少次,而不是把它们算进主对话。
+    unknown = next((item for item in report.sources if not item.key), None)
+    if unknown is not None and unknown.calls:
+        notes.append(
+            "有 " + str(unknown.calls) + " 次调用**没有来源标签**(D195 之前的旧账),"
+            "单列成「未标注」,没有算进主对话 —— 那几次可能是看图/识别,现在分不出来了。"
         )
     if report.totals.web_calls:
         notes.append(

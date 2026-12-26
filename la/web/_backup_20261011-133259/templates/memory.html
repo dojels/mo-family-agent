@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}记忆 · 生活助手{% endblock %}
+{% block body %}
+<h1>记忆</h1>
+
+<p class="muted">
+  这一页把<strong>每一层记忆</strong>摊开给你看 —— 从最原始、删了就没了的那一层,
+  一直排到模型这一轮真正读到的东西。<strong>全部读本地文件与本地表,不经过模型。</strong>
+</p>
+
+{% if view.total_active_facts == 0 and view.total_summaries == 0 %}
+<p class="warn">
+  还没有任何<strong>长期记忆</strong> —— 事实(facts)与摘要都是空的。
+  这意味着助手<strong>记不住任何跨对话的事</strong>,每一轮都要重新认识你。
+  去 <a href="/chat">聊天</a> 说一句「记住:我不吃香菜」就会写进一条事实;
+  或者攒够几轮对话后跑 <code>python -m la --compact</code> 把事件压成摘要。
+</p>
+{% endif %}
+
+<section class="card">
+  <h2>总览</h2>
+  <p class="big">{{ view.total_events }} <small>条事件</small>
+    · {{ view.total_summaries }} <small>条摘要</small>
+    · {{ view.total_active_facts }} <small>条生效事实</small></p>
+  <p class="muted">生成时间 {{ view.generated_at }}</p>
+</section>
+
+{% for layer in view.layers %}
+<section class="card">
+  <h2>
+    <span class="tag">{{ layer.code }}</span>
+    {{ layer.name }}
+    {% if layer.rebuildable %}
+      <span class="tag confirmed" title="这一层丢了可以从下层重放重建">可重建</span>
+    {% else %}
+      <span class="tag draft" title="这一层是事实源,删了就真没了">不可重建</span>
+    {% endif %}
+  </h2>
+
+  <p class="muted">{{ layer.note }}</p>
+  <p class="muted">位置:<code>{{ layer.source }}</code></p>
+
+  {% if layer.stats %}
+  <p class="bar">
+    {% for label, value in layer.stats %}<span class="tag">{{ label }} {{ value }}</span>{% endfor %}
+  </p>
+  {% endif %}
+
+  {% if layer.empty %}
+    <p class="muted">(这一层现在是空的){{ layer.empty_hint }}</p>
+  {% elif layer.raw %}
+    <pre class="raw">{{ layer.raw }}</pre>
+  {% else %}
+    <table>
+      <thead><tr>{% for col in layer.columns %}<th>{{ col }}</th>{% endfor %}</tr></thead>
+      <tbody>
+      {% for row in layer.rows %}
+        <tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+</section>
+{% endfor %}
+
+<p class="disclaimer">
+  ⚠️ <strong>一条错的永久事实会污染之后每一轮对话。</strong>
+  看到不对的内容,到聊天里说「忘掉那条关于 X 的事实」,或者在 L3 里核对它是不是已经被取代。
+  记忆<strong>不允许被静默篡改</strong>:所有变更都留在 <code>ops_audit</code> 里。
+</p>
+{% endblock %}

@@ -1,0 +1,178 @@
+{% extends "base.html" %}
+{% block title %}经济数据 · 默{% endblock %}
+{% block body %}
+<div class="page wide finance-page">
+
+  {% set generated_at = view.generated_at %}
+  {% include "_finance_head.html" %}
+
+  {% if view.error %}
+  <section class="card accent">
+    <h2>数据还没准备好</h2>
+    <p class="warn">{{ view.error }}</p>
+    <p class="muted">请检查独立经济服务是否已启动、LA_ECON_SERVICE_URL/TOKEN 是否配置，以及服务端 finance.db / reports.db 是否就绪。</p>
+  </section>
+  {% else %}
+
+  <div class="metric-grid">
+    {% for item in view.metrics %}
+    <div class="metric">
+      <div class="metric-label">{{ item.label }}</div>
+      <div class="metric-value">{{ item.value }}<span class="metric-unit">{{ item.unit }}</span></div>
+      <div class="metric-label" style="margin-top:6px;font-weight:400;letter-spacing:0">{{ item.note }}</div>
+    </div>
+    {% endfor %}
+  </div>
+
+  <section class="card tinted">
+    <h2>数据构建与校验</h2>
+    <div class="finance-build">
+      <span class="tag">上次构建 {{ view.build.finished_at }}（{{ view.build.status_label }}）</span>
+      <span class="tag">原始响应 {{ view.build.raw_responses }} 份</span>
+      <span class="tag">外部观察 {{ view.build.external_observations }} 条</span>
+      <span class="tag">快照 {{ view.build.snapshots }} 个</span>
+    </div>
+    {% if view.build.error_text %}<p class="warn">{{ view.build.error_text }}</p>{% endif %}
+    {% if view.validation %}
+    <div class="finance-build">
+      <span class="tag {{ view.validation.status_tone }}">最新校验 {{ view.validation.finished_at }}（{{ view.validation.status_label }}）</span>
+      <span class="tag">通过 {{ view.validation.counts.pass }}</span>
+      <span class="tag {{ 'fail' if view.validation.counts.fail else '' }}">失败 {{ view.validation.counts.fail }}</span>
+      <span class="tag {{ 'draft' if view.validation.counts.warn else '' }}">提示 {{ view.validation.counts.warn }}</span>
+      <span class="tag">跳过 {{ view.validation.counts.skip }}</span>
+    </div>
+    {% else %}
+    <p class="muted">还没有校验运行记录。</p>
+    {% endif %}
+  </section>
+
+  <div class="section-head">
+    <h2>覆盖标的</h2>
+    <span class="section-note">每只标的的报告期与最新一期</span>
+  </div>
+  <section class="card">
+    <ul class="list">
+      {% for company in view.instruments %}
+      <li class="row finance-company">
+        <div class="row-main">
+          <div class="row-title">{{ company.name }} <span class="muted">{{ company.code }}</span></div>
+          <span class="row-sub">{{ company.secucode or company.code }} · {{ company.period_count }} 个报告期 · {{ company.first_period }} 至 {{ company.last_period }}</span>
+        </div>
+        <div class="row-value">最新 {{ company.last_period }}</div>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+
+  <div class="section-head">
+    <h2>校验结果</h2>
+    <span class="section-note">失败和提示逐条列出；跳过通常是上年同期缺失</span>
+  </div>
+  <section class="card">
+    {% if view.validation %}
+      {% if view.validation.issue_groups %}
+        {% for group in view.validation.issue_groups %}
+        <details class="finance-fold">
+          <summary>
+            <span>{{ group.label }}</span>
+            <span class="tag {{ 'draft' if group.status == 'warn' else 'fail' }}">{{ group.issues|length }} 条 · {{ group.status_label }}</span>
+          </summary>
+          <ul class="finance-issue-list">
+            {% for item in group.issues %}
+            <li>
+              <span class="finance-issue-meta">{{ item.instrument_code }} · {{ item.report_date }}</span>
+              {{ item.message }}
+            </li>
+            {% endfor %}
+          </ul>
+        </details>
+        {% endfor %}
+      {% else %}
+      <p class="ok">最新一次校验没有失败或提示。</p>
+      {% endif %}
+    {% else %}
+    <p class="muted">还没有校验运行记录。</p>
+    {% endif %}
+  </section>
+
+  <div class="section-head">
+    <h2>官方原文复核</h2>
+    <span class="section-note">可选的 official_recheck.json；这里只展示已生成的复核摘要</span>
+  </div>
+  <section class="card">
+    {% if view.official_recheck %}
+      {% if view.official_recheck.error %}
+      <p class="warn">{{ view.official_recheck.error }}</p>
+      {% else %}
+      <div class="finance-official-state">
+        {% if view.official_recheck.all_resolved %}
+        <span class="tag confirmed">全部已解释</span>
+        {% else %}
+        <span class="tag draft">尚有未解释</span>
+        {% endif %}
+        <span class="tag">{{ view.official_recheck.combination_count }} 组差异</span>
+        <span class="tag">{{ view.official_recheck.item_count }} 个关键科目</span>
+        <span class="tag">{{ view.official_recheck.report_count }} 份公告</span>
+        <span class="page-meta">生成于 {{ view.official_recheck.generated_at }}</span>
+      </div>
+      <p class="finance-official-meta">{{ view.official_recheck.scope }}</p>
+      {% if view.official_recheck.combinations %}
+      <details class="about">
+        <summary>看每一组差异在原文哪一页、值是什么</summary>
+        <div class="about-body">
+          {% if view.official_recheck.conclusion %}<p>{{ view.official_recheck.conclusion }}</p>{% endif %}
+          {% for combo in view.official_recheck.combinations %}
+          <div class="finance-resolution">
+            <div class="finance-resolution-head">
+              <strong>{{ combo.company_name }} {{ combo.code }}</strong>
+              <span>{{ combo.report_date }} · {{ combo.statement_label }}</span>
+              <span class="tag">{{ combo.item_count }} 项</span>
+              {% if combo.resolved %}<span class="tag confirmed">已解释</span>{% else %}<span class="tag draft">未解释</span>{% endif %}
+            </div>
+            <div class="finance-resolution-report">后发报告：{{ combo.later_report }}；原始报告：{{ combo.original_report }}</div>
+            <ul class="finance-item-list">
+              {% for item in combo.rows %}
+              <li>
+                <strong>{{ item.name }}</strong>：
+                <span class="finance-item-values">F10 {{ item.f10 }} / 新浪 {{ item.sina }}</span>
+                （F10 页码 {{ item.later_pages|join('、') or '—' }}；原报告页码 {{ item.original_pages|join('、') or '—' }}）
+              </li>
+              {% endfor %}
+            </ul>
+          </div>
+          {% endfor %}
+        </div>
+      </details>
+      {% endif %}
+      {% endif %}
+    {% else %}
+    <p class="muted">没有附带 official_recheck.json，官方原文复核摘要未展示；财务事实和公告库不受影响。</p>
+    {% endif %}
+  </section>
+
+  <div class="section-head">
+    <h2>公告库</h2>
+    <span class="section-note">{{ view.reports.count }} 份公告 · {{ view.reports.page_count_text }} 页</span>
+  </div>
+  <section class="card">
+    <ul class="list">
+      {% for report in view.reports.documents %}
+      <li class="row finance-report">
+        <div class="row-main">
+          <div class="row-title">{{ report.title }}</div>
+          <span class="row-sub">{{ report.company_name }} {{ report.code }} · {{ report.kind_label }} · {{ report.report_year }} · 发布 {{ report.published_at or '—' }} · {{ report.page_count }} 页</span>
+        </div>
+        {% if report.source_url %}
+        <a class="pill" href="{{ report.source_url }}" target="_blank" rel="noopener noreferrer">官方 PDF</a>
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
+  <p class="page-foot finance-foot">
+    只读页面：不写数据、不调模型。数据由独立 econ-agent 项目构建、校验后同步到 <span class="mono">data/finance</span>；更新前先备份。
+  </p>
+</div>
+{% endblock %}

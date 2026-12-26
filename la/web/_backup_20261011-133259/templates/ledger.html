@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}账本 · 生活助手{% endblock %}
+{% block body %}
+<h1>账本</h1>
+
+<form class="bar" method="get" action="/ledger">
+  <label>周期 <input type="text" name="period" value="{{ period }}" placeholder="2026-10"></label>
+  <button type="submit">看看</button>
+</form>
+
+{% if undoable %}
+<form method="post" action="/ledger/undo" class="bar">
+  <input type="hidden" name="_idem" value="{{ idem() }}">
+  <span>刚才删掉了「{{ undoable }}」</span>
+  <button class="ghost">撤销</button>
+</form>
+{% endif %}
+
+{% if error %}
+<p class="warn">查询出错:{{ error }}</p>
+{% endif %}
+
+{% if summary %}
+<section class="card">
+  <h2>{{ summary.period }} 支出</h2>
+  <p class="big">约 ¥{{ "%.2f"|format(summary.total_cents / 100) }}
+    <small>共 {{ summary.txn_count }} 笔 · 来源 {{ summary.source }}</small></p>
+  {% if summary.groups %}
+  <table>
+    <thead><tr><th>分类</th><th class="num">金额</th><th class="num">笔数</th></tr></thead>
+    <tbody>
+    {% for g in summary.groups %}
+      <tr><td>{{ g.key }}</td>
+          <td class="num">¥{{ "%.2f"|format(g.total_cents / 100) }}</td>
+          <td class="num">{{ g.txn_count }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted">数字全部来自 SQL 聚合;{{ summary.note }}</p>
+  {% else %}
+  <p class="muted">这个周期没有已确认的支出。</p>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if drafts %}
+<section class="card accent">
+  <h2>待确认({{ drafts|length }})</h2>
+  <table>
+    <thead><tr><th>时间</th><th>对方</th><th class="act">操作</th></tr></thead>
+    <tbody>
+    {% for d in drafts %}
+      <tr>
+        <td>{{ d.ts[:16] }}</td>
+        <td>{{ d.payee or "(无对方)" }}</td>
+        <td class="act">
+          <form method="post" action="/ledger/confirm/{{ d.id }}"><input type="hidden" name="_idem" value="{{ idem() }}"><button>确认入账</button></form>
+          <form method="post" action="/ledger/void/{{ d.id }}"><input type="hidden" name="_idem" value="{{ idem() }}"><button class="ghost">作废</button></form>
+          <form method="post" action="/ledger/delete/{{ d.id }}"><input type="hidden" name="_idem" value="{{ idem() }}"><button class="ghost">删除</button></form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>明细</h2>
+  {% if rows %}
+  <table>
+    <thead><tr><th>时间</th><th>对方</th><th>状态</th><th>来源</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr><td>{{ r.ts[:16] }}</td><td>{{ r.payee or "-" }}</td>
+          <td><span class="tag {{ r.status }}">{{ r.status }}</span></td>
+          <td class="muted">{{ r.source }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">这个周期还没有记录。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>退出保险</h2>
+  <p class="muted">账本可以导出成 Beancount 文本,随时带走:
+    <code>python -m la --export-beancount</code></p>
+</section>
+{% endblock %}

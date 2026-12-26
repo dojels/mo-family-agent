@@ -809,8 +809,15 @@ class IngestPipelineTestCase(Fixture):
         outcome = self.intake.ingest_material(material.id, actor="user")
         self.assertEqual(outcome["handled"], HANDLED_STORED)
         self.assertEqual(self.study.list_problems({}), [], "不是题目就不该进错题本")
-        self.assertIn("看着不是题目", outcome["message"])
         self.assertIn("风景照", outcome["message"])
+        # ⭐ D189:认出是什么之后不再说"不是题目" —— 别对着一张风景照讲错题本
+        self.assertNotIn("不是题目", outcome["message"])
+        self.assertIn("说一声", outcome["message"])
+        # ⭐ D189:不是题目 -> 交接(handoff),不是终点
+        self.assertTrue(outcome["handoff"], "不是题目要交接给对话")
+        self.assertEqual(outcome["summary"], "这是一张风景照")
+        self.assertEqual(outcome["kind"], "other", "模型没给 kind 时一律 other,不猜")
+        self.assertNotIn("没有录进错题本", outcome["message"])
 
     def test_offline_mode_keeps_the_photo(self):
         service = IntakeService(self.conn, study=self.study, media=self.media, client_factory=None)
@@ -835,12 +842,37 @@ class IngestPipelineTestCase(Fixture):
         self.assertIn("照片收到", render_ingest_result(
             {"material_id": 1, "offline": True, "message": "照片收到了,但现在没有可用的模型。"}
         ))
-        self.assertIn("不是题目", render_ingest_result(
+        self.assertIn("一只猫", render_ingest_result(
             {"material_id": 2, "is_problem": False, "reason": "一只猫"}
         ))
         self.assertIn("看着像题目", render_ingest_result(
             {"material_id": 3, "is_problem": True, "error": "拍糊了"}
         ))
+        # ⭐ D189:非题目不再是死路 —— 只陈述事实 + 留一个出口
+        tail = render_ingest_result(
+            {"material_id": 4, "is_problem": False, "parsed": True,
+             "kind": "document", "reason": "通信行业标准附录页"}
+        )
+        self.assertIn("通信行业标准附录页", tail)
+        self.assertNotIn("没有录进错题本", tail)
+        self.assertIn("说一声", tail)
+        # 识别失败与不是题目要分开说(前者该重拍)
+        self.assertIn("没认出来", render_ingest_result(
+            {"material_id": 5, "is_problem": False, "parsed": False, "error": "超时"}
+        ))
+
+    def test_vision_kind_is_read_and_unknown_falls_back_to_other(self):
+        from la.llm.vision import parse_full_response
+
+        doc = parse_full_response(json.dumps(
+            {"is_problem": False, "kind": "document", "reason": "标准附录页"},
+            ensure_ascii=False,
+        ))
+        self.assertEqual(doc.kind, "document")
+        weird = parse_full_response(json.dumps(
+            {"is_problem": False, "kind": "表格", "reason": "x"}, ensure_ascii=False,
+        ))
+        self.assertEqual(weird.kind, "other", "不认识的说法一律 other,不做模糊匹配")
 
 
 # ==========================================================================
@@ -872,6 +904,12 @@ class BridgeAttachmentTestCase(Fixture):
         )
         os.environ["LA_LLM_PROVIDER"] = "fake"
         _config._settings = None
+        # ⭐ 连发合并窗口默认 2 秒:测试里调到 0.05,免得每个用例白等。
+        from la.bridge import bridge as _bridge_module
+
+        self._bridge_module = _bridge_module
+        self._merge_quiet = _bridge_module.MERGE_QUIET_S
+        _bridge_module.MERGE_QUIET_S = 0.05
         self._bridges: list = []
 
     def tearDown(self) -> None:
@@ -885,6 +923,7 @@ class BridgeAttachmentTestCase(Fixture):
         for key, value in self._patched.items():
             setattr(self._config, key, value)
         self._config._settings = None
+        self._bridge_module.MERGE_QUIET_S = self._merge_quiet
         super().tearDown()
 
     def _bridge(self):
@@ -1012,6 +1051,201 @@ class BridgeAttachmentTestCase(Fixture):
         # 归宿如实记成"已留档",不是"待处理"
         row = self.conn.execute("SELECT kind, handled FROM app_materials").fetchone()
         self.assertEqual(tuple(row), ("voice", HANDLED_STORED))
+
+    # -- D189/D190:图片先分诊,再决定"录题"还是"交给对话" ------------------
+    def test_photo_that_is_not_a_problem_hands_off_to_the_agent(self):
+        """⭐ 回归:不是题目**不再是终点** —— 以前发一句"已留档"就 return 了。"""
+        from la.bridge import Attachment, Inbound
+
+        bridge, _transport = self._bridge()
+        thread = bridge.thread("wxid_me")
+        thread.session.intake._client_factory = lambda: StubVision(NOT_A_PROBLEM_REPLY)
+        events = self._drain(thread, Inbound(
+            channel="weixin", user_id="wxid_me", thread_id="wxid_me", text="",
+            external_id="ilink:h1",
+            attachments=[Attachment(kind="image", data=PNG_1PX, name="标准页.png",
+                                    media_type="image/png", external_id="ilink:h1:0")],
+        ))
+        events_log = thread.session.store.events("bridge:wxid_me")
+        self.assertTrue(
+            [e for e in events_log if e.type == "turn/start"],
+            "不是题目也要起一轮 —— 只发图 + 一句'已留档'就是这次要修的死路",
+        )
+        dumped = [json.dumps(e.data, ensure_ascii=False) for e in events_log]
+        self.assertTrue(any("风景照" in text for text in dumped),
+                        "它已经看出来的内容要交给对话,不能丢掉")
+        self.assertTrue(any("image_view" in text for text in dumped),
+                        "交接时要说清用哪个工具看细节")
+        body = " ".join(str(event["data"]) for event in events if event["event"] == "text")
+        self.assertNotIn("没有录进错题本", body, "这句把错题当默认,已删")
+        conn = thread.session.assistant_conn
+        self.assertEqual(conn.execute("SELECT count(*) FROM app_problems").fetchone()[0], 0)
+        self.assertEqual(tuple(conn.execute("SELECT handled FROM app_materials").fetchone()),
+                         (HANDLED_STORED,))
+
+    def test_asking_to_extract_skips_the_quiz_pipeline(self):
+        """说了"把表格提出来"就别再拿"是不是题目"去判它(也省一次视觉调用)。"""
+        from la.bridge import Attachment, Inbound
+
+        bridge, _transport = self._bridge()
+        thread = bridge.thread("wxid_me")
+        stub = StubVision(NOT_A_PROBLEM_REPLY)
+        thread.session.intake._client_factory = lambda: stub
+        self._drain(thread, Inbound(
+            channel="weixin", user_id="wxid_me", thread_id="wxid_me",
+            text="这张不是错题,把表格提出来", external_id="ilink:h2",
+            attachments=[Attachment(kind="image", data=PNG_1PX, name="附录.png",
+                                    media_type="image/png", external_id="ilink:h2:0")],
+        ))
+        self.assertEqual(stub.calls, 0, "他要看图取内容,不该先跑一遍错题识别")
+        events_log = thread.session.store.events("bridge:wxid_me")
+        self.assertTrue([e for e in events_log if e.type == "turn/start"])
+        users = [e for e in events_log if e.type == "user/message"]
+        self.assertTrue(users, "交接的图要进这一轮的用户消息")
+        self.assertIn("image_view", json.dumps(users[-1].data, ensure_ascii=False))
+
+    def test_saying_record_keeps_the_fast_path(self):
+        """说了"录"就照旧直录、不起对话(D83 的取舍不许被这次改动冲掉)。"""
+        from la.bridge import Attachment, Inbound
+
+        bridge, _transport = self._bridge()
+        thread = bridge.thread("wxid_me")
+        stub = StubVision()
+        thread.session.intake._client_factory = lambda: stub
+        self._drain(thread, Inbound(
+            channel="weixin", user_id="wxid_me", thread_id="wxid_me", text="录成错题",
+            external_id="ilink:h3",
+            attachments=[Attachment(kind="image", data=PNG_1PX, name="错题.png",
+                                    media_type="image/png", external_id="ilink:h3:0")],
+        ))
+        # ⚠️ 不只 1 次:认出来之后补答案/裁图也会走同一个视觉客户端,这里只钉"真的看了图"。
+        self.assertGreaterEqual(stub.calls, 1)
+        self.assertEqual(
+            thread.session.assistant_conn.execute(
+                "SELECT count(*) FROM app_problems").fetchone()[0], 1)
+        # 带文字的消息照旧起一轮(他补的那句话要和照片在同一轮里),但录入结果必须
+        # 先说清楚 —— 这一轮的用户消息里带着"已录进错题本"那张便签。
+        users = [e for e in thread.session.store.events("bridge:wxid_me")
+                 if e.type == "user/message"]
+        self.assertIn("已录进错题本", json.dumps(users[-1].data, ensure_ascii=False))
+
+    # -- D191/D192:文件也要有下一步;一批图只写一条便签;连发并成一轮 --------
+    def test_file_only_message_starts_a_turn(self):
+        """⭐ 回归:只发一个 PDF 时,以前只回一句"已存成素材 #N"就结束了。"""
+        from la.bridge import Attachment, Inbound
+
+        bridge, _transport = self._bridge()
+        thread = bridge.thread("wxid_me")
+        self._drain(thread, Inbound(
+            channel="weixin", user_id="wxid_me", thread_id="wxid_me", text="",
+            external_id="ilink:f1",
+            attachments=[Attachment(kind="file", data=b"%PDF-1.4 fake", name="规范.pdf",
+                                    media_type="application/pdf", external_id="ilink:f1:0")],
+        ))
+        events_log = thread.session.store.events("bridge:wxid_me")
+        self.assertTrue([e for e in events_log if e.type == "turn/start"],
+                        "文件也要交给对话,不能存完就停")
+        users = [e for e in events_log if e.type == "user/message"]
+        dumped = json.dumps(users[-1].data, ensure_ascii=False)
+        self.assertIn("file(action=read", dumped)
+        self.assertIn("规范.pdf", dumped)
+
+    def test_many_photos_share_one_handoff_note(self):
+        """一次 9 张:一条便签、一轮对话,而不是一张一条。"""
+        from la.bridge import Attachment, Inbound
+
+        bridge, _transport = self._bridge()
+        thread = bridge.thread("wxid_me")
+        stub = StubVision(NOT_A_PROBLEM_REPLY)
+        thread.session.intake._client_factory = lambda: stub
+        attachments = [
+            Attachment(kind="image", data=PNG_1PX, name=str(i) + ".png",
+                       media_type="image/png", external_id="ilink:p" + str(i) + ":0")
+            for i in range(3)
+        ]
+        self._drain(thread, Inbound(
+            channel="weixin", user_id="wxid_me", thread_id="wxid_me",
+            text="把这几张图的文字提出来", external_id="ilink:p3",
+            attachments=attachments,
+        ))
+        self.assertEqual(stub.calls, 0, "他说了要看内容,就不该跑错题识别")
+        events_log = thread.session.store.events("bridge:wxid_me")
+        users = [e for e in events_log if e.type == "user/message"]
+        dumped = json.dumps(users[-1].data, ensure_ascii=False)
+        self.assertIn("3 张图", dumped)
+        self.assertEqual(dumped.count("【收到一张图"), 0, "不该一张一条")
+        turns = [e for e in events_log if e.type == "turn/start"]
+        self.assertEqual(len(turns), 1, "三条消息只该起一轮")
+
+    def test_burst_text_and_file_become_one_turn(self):
+        """先打字、2 秒后补文件 —— 并成同一轮(这次生产事故的原样)。"""
+        from la.bridge import Attachment, Inbound
+
+        bridge, _transport = self._bridge()
+        thread = bridge.thread("wxid_me")
+        thread.merge_quiet_s = 0.3
+        thread.merge_max_s = 2.0
+        first = Inbound(channel="weixin", user_id="wxid_me", thread_id="wxid_me",
+                        text="转成word文档,保持原文", external_id="ilink:b1")
+        second = Inbound(
+            channel="weixin", user_id="wxid_me", thread_id="wxid_me", text="",
+            external_id="ilink:b2",
+            attachments=[Attachment(kind="file", data=b"%PDF-1.4 fake", name="规范.pdf",
+                                    media_type="application/pdf", external_id="ilink:b2:0")],
+        )
+
+        async def both():
+            task = asyncio.create_task(_collect(thread, first))
+            await asyncio.sleep(0.1)          # 模拟"文件晚两秒到"
+            late = await _collect(thread, second)
+            return await task, late
+
+        first_events, second_events = asyncio.run(both())
+        self.assertEqual(second_events, [], "被并进来的那条不该再回一遍")
+        self.assertTrue([e for e in first_events if e["event"] == "text"])
+        users = [e for e in thread.session.store.events("bridge:wxid_me")
+                 if e.type == "user/message"]
+        dumped = json.dumps(users[-1].data, ensure_ascii=False)
+        self.assertIn("转成word文档", dumped)
+        self.assertIn("个文件", dumped)
+        self.assertEqual(
+            len([e for e in thread.session.store.events("bridge:wxid_me")
+                 if e.type == "turn/start"]),
+            1, "文字和文件该是同一轮",
+        )
+
+    def test_image_intent_classifier(self):
+        from la.bridge.bridge import (
+            IMAGE_INTENT_AUTO, IMAGE_INTENT_RECORD, IMAGE_INTENT_VIEW,
+            classify_image_intent,
+        )
+
+        self.assertEqual(classify_image_intent(""), IMAGE_INTENT_AUTO)
+        self.assertEqual(classify_image_intent("录画圈的两道错题"), IMAGE_INTENT_RECORD)
+        self.assertEqual(classify_image_intent("这张不是错题,把表格提出来"), IMAGE_INTENT_VIEW,
+                         "否定说法要先认 —— 含'错题'不等于要录")
+        self.assertEqual(classify_image_intent("帮我记录一下这张发票"), IMAGE_INTENT_AUTO,
+                         "'记录'不是录错题;拿不准就交给分诊")
+        self.assertEqual(classify_image_intent("看看这上面写的什么"), IMAGE_INTENT_VIEW)
+        self.assertEqual(classify_image_intent("这是标准的附录页"), IMAGE_INTENT_AUTO,
+                         "'附录'里的'录'不是录题")
+
+    def test_quiz_write_intake_records_a_material(self):
+        """分诊判错时的回程:把原图送回流水线,而不是手工填字段。"""
+        bridge, _transport = self._bridge()
+        thread = bridge.thread("wxid_me")
+        thread.session.intake._client_factory = lambda: StubVision()
+        material, _fresh = thread.session.materials.ingest_bytes(
+            PNG_1PX, channel="weixin", external_id="x:44", thread_id="wxid_me",
+        )
+        spec = next(item for item in thread.session.registry.specs()
+                    if item.name == "quiz_write")
+        result = asyncio.run(spec.handler({"action": "intake", "material_id": material.id}))
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["recorded"]), 1)
+        self.assertEqual(
+            thread.session.assistant_conn.execute(
+                "SELECT count(*) FROM app_problems").fetchone()[0], 1)
 
     def test_failed_attachment_is_reported_not_swallowed(self):
         from la.bridge import Attachment, Inbound
@@ -1154,6 +1388,97 @@ class BridgeAttachmentTestCase(Fixture):
         ))
         self.assertEqual([e for e in second if e["event"] == "file"], [])
         self.assertEqual(second[-1]["data"]["files"], 0)
+
+    def _fake_turn_writing_page(self, thread, title: str, versions: int = 4) -> None:
+        """用真正的 html_page 工具连续 create + patch,模拟智能体自己迭代版面。"""
+        from la.base import html_page as hp
+
+        session = thread.session
+        spec = next(
+            item for item in hp.build_html_tools(
+                artifacts=session.artifacts, receipts=session.receipts,
+                receipt_domain=DOMAIN_ARTIFACT, session_id=session.session_id,
+            )
+            if item.name == "html_page"
+        )
+
+        async def fake_respond(text, **kwargs):
+            current = await spec.handler({
+                "title": title,
+                "html": "<!doctype html><html><body><p>版本 1</p></body></html>",
+            })
+            for number in range(2, versions + 1):
+                # 智能体每改完一次会拿着**最新那版**的文件名继续改。
+                current = await spec.handler({
+                    "action": "patch", "filename": current["name"],
+                    "old_string": "<p>版本 " + str(number - 1) + "</p>",
+                    "new_string": "<p>版本 " + str(number) + "</p>",
+                })
+                self.assertTrue(current.get("receipt_id"), "每一版都要真的留下回执")
+            return ChatResult(text="完成了。", model="stub")
+
+        session.respond = fake_respond
+
+    def test_page_versions_send_only_the_last_one(self) -> None:
+        """⭐ 真机(2026-12-14):create + 3 次 patch → 微信收到 4 个同名网页文件。
+
+        根因:每次写入都有一条 artifact 回执,桥接层以前把本轮所有回执都变成文件事件。
+        中间版本是智能体自查后的迭代产物,不该发到用户手里,也不该占发送额度。
+        """
+        from la.bridge import Inbound
+
+        bridge, _transport = self._bridge()
+        thread = bridge.thread("wxid_me")
+        self._fake_turn_writing_page(thread, "近两周运动回顾_12-01_12-14", versions=4)
+        events = self._drain(thread, Inbound(
+            channel="weixin", user_id="wxid_me", thread_id="wxid_me",
+            text="把近两周的运动情况做成 HTML 发我", external_id="ilink:page1",
+        ))
+        files = [event["data"] for event in events if event["event"] == "file"]
+        self.assertEqual(len(files), 1, "同一页只该收到最后一版: " + str(files))
+        self.assertEqual(files[0]["name"], "近两周运动回顾_12-01_12-14-v4.html")
+        self.assertIn("版本 4", Path(files[0]["path"]).read_text(encoding="utf-8"))
+        self.assertEqual(events[-1]["data"]["files"], 1)
+
+    def test_rewritten_file_same_name_sends_only_the_last_one(self) -> None:
+        """同一个文件名反复改写:只交最后一版;换了名字的其它交付物照常发。"""
+        from la.bridge import Inbound
+
+        bridge, _transport = self._bridge()
+        thread = bridge.thread("wxid_me")
+        session = thread.session
+
+        async def fake_respond(text, **kwargs):
+            for number in (1, 2, 3):
+                artifact = session.artifacts.register_text(
+                    "第 " + str(number) + " 版", filename="本周小结.md", label="本周小结.md",
+                )
+                session.receipts.record(
+                    kind="artifact.file", domain=DOMAIN_ARTIFACT, label="产物:本周小结.md",
+                    detail={"artifact_id": artifact.id, "name": "本周小结.md",
+                            "bytes": artifact.byte_size},
+                )
+            other = session.artifacts.register_text(
+                "# 附:数据表", filename="明细.md", label="明细.md",
+            )
+            session.receipts.record(
+                kind="artifact.file", domain=DOMAIN_ARTIFACT, label="产物:明细.md",
+                detail={"artifact_id": other.id, "name": "明细.md",
+                        "bytes": other.byte_size},
+            )
+            session.receipts.conn.commit()
+            return ChatResult(text="完成了。", model="stub")
+
+        session.respond = fake_respond
+        events = self._drain(thread, Inbound(
+            channel="weixin", user_id="wxid_me", thread_id="wxid_me",
+            text="做本周小结,再附一份明细", external_id="ilink:ver1",
+        ))
+        files = [event["data"] for event in events if event["event"] == "file"]
+        self.assertEqual(sorted(item["name"] for item in files),
+                         ["明细.md", "本周小结.md"], files)
+        summary = next(item for item in files if item["name"] == "本周小结.md")
+        self.assertEqual(Path(summary["path"]).read_text(encoding="utf-8"), "第 3 版")
 
     def test_undone_artifact_is_not_sent(self):
         """撤销掉的产物文件已经被删掉了,不能再发出去。"""

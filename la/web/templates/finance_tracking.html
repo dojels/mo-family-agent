@@ -1,0 +1,355 @@
+{% extends "base.html" %}
+{% block title %}数据追踪 · 经济数据{% endblock %}
+
+{% macro indicator_card(ind) %}
+<article class="finance-track-card">
+  <header class="finance-track-head">
+    <strong>{{ ind.name }}</strong>
+    <span class="tag">{{ ind.category_label }}</span>
+  </header>
+  <div class="finance-track-value">
+    {% if ind.latest %}{{ ind.latest.value }}<span class="finance-track-unit">{{ ind.unit }}</span>{% else %}未录入{% endif %}
+  </div>
+  <div class="finance-track-meta">
+    {% if ind.latest %}
+      {{ ind.latest.observed_on }} · {{ ind.frequency_label }} · {{ ind.latest.source_label or '手工录入' }}
+      {% if ind.latest.source_url %} · <a href="{{ ind.latest.source_url }}" target="_blank" rel="noopener">来源</a>{% endif %}
+      {% if ind.trend.fetched_display %} · {{ ind.trend.fetched_label }} {{ ind.trend.fetched_display }}{% endif %}
+    {% else %}{{ ind.frequency_label }}{% endif %}
+  </div>
+
+  {% if ind.trend.has_trend %}
+  <div class="finance-trend-chart">
+    <svg viewBox="0 0 100 32" preserveAspectRatio="none" role="img"
+         aria-label="{{ ind.name }}{{ ind.trend.span_label }}趋势，{{ ind.trend.points|length }} 个观测点，{{ ind.trend.start_on }} 至 {{ ind.trend.end_on }}；悬停折线可看具体数值">
+      <polygon points="{{ ind.trend.chart.area }}" class="finance-trend-area"></polygon>
+      <polyline points="{{ ind.trend.chart.line }}" class="finance-trend-line" vector-effect="non-scaling-stroke"></polyline>
+      <circle cx="{{ ind.trend.chart.dot[0] }}" cy="{{ ind.trend.chart.dot[1] }}" r="1.4" class="finance-trend-dot" vector-effect="non-scaling-stroke"></circle>
+      <g class="finance-trend-hover">
+        <line class="finance-trend-guide" x1="0" y1="0" x2="0" y2="32" vector-effect="non-scaling-stroke"></line>
+        <circle class="finance-trend-hover-dot" cx="0" cy="0" r="1.7" vector-effect="non-scaling-stroke"></circle>
+      </g>
+    </svg>
+    <div class="finance-trend-tooltip" hidden></div>
+    <div class="finance-trend-axis">
+      <span>{{ ind.trend.start_on }}</span>
+      <span>{{ ind.trend.span_label }}</span>
+      <span>{{ ind.trend.end_on }}</span>
+    </div>
+    <script type="application/json" class="finance-trend-data">{{ ind.trend.tooltip | tojson }}</script>
+  </div>
+  {% elif ind.trend.count == 1 %}
+  <p class="finance-trend-empty">当前区间只有 1 个观测点；至少需要 2 个点才能判断趋势。</p>
+  {% else %}
+  <p class="finance-trend-empty">还没有历史观测。公共源尚未提供数据时，可先手工录入观测。</p>
+  {% endif %}
+
+  {% if ind.trend.has_trend or ind.trend.change %}
+  <div class="finance-trend-stats">
+    {% if ind.trend.change %}
+    <span><small>较上期</small>
+      {{ '↑' if ind.trend.change.direction == 'up' else ('↓' if ind.trend.change.direction == 'down' else '→') }}
+      {{ ind.trend.change.abs }}{% if ind.trend.change.abs_label %} {{ ind.trend.change.abs_label }}{% endif %}
+      {% if ind.trend.change.pct %}（{{ ind.trend.change.pct }}）{% endif %}
+    </span>
+    {% endif %}
+    {% if ind.trend.window_change %}
+    <span><small>{{ ind.trend.span_label }}变化</small>
+      {{ '↑' if ind.trend.window_change.direction == 'up' else ('↓' if ind.trend.window_change.direction == 'down' else '→') }}
+      {{ ind.trend.window_change.abs }}{% if ind.trend.window_change.abs_label %} {{ ind.trend.window_change.abs_label }}{% endif %}
+      {% if ind.trend.window_change.pct %}（{{ ind.trend.window_change.pct }}）{% endif %}
+    </span>
+    {% endif %}
+    {% if ind.trend.range %}
+    <span title="高点 {{ ind.trend.range.high_on }}，低点 {{ ind.trend.range.low_on }}"><small>{{ ind.trend.span_label }}区间</small>
+      {{ ind.trend.range.low }}–{{ ind.trend.range.high }} {{ ind.unit }}
+    </span>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <p class="finance-track-desc">{{ ind.description }}</p>
+</article>
+{% endmacro %}
+
+{% block body %}
+<div class="page wide finance-page">
+
+  {% include "_finance_head.html" %}
+
+  {% if notice %}<section class="card finance-notice"><p>{{ notice }}</p></section>{% endif %}
+  {% if error %}<section class="card accent"><p class="warn">{{ error }}</p></section>{% endif %}
+
+  {% if service_error %}
+  <section class="card accent">
+    <h2>经济服务暂时不可用</h2>
+    <p class="warn">{{ service_error }}</p>
+    <p class="muted">请检查独立经济服务、LA_ECON_SERVICE_URL/TOKEN，以及服务端状态。</p>
+  </section>
+  {% else %}
+  <div class="metric-grid finance-summary">
+    <div class="metric">
+      <div class="metric-label">内置指标</div>
+      <div class="metric-value">{{ tracking.counts.builtin_indicators }}<span class="metric-unit">个</span></div>
+      <div class="finance-metric-note">CPI、利率、黄金、茅台批价等</div>
+    </div>
+    <div class="metric">
+      <div class="metric-label">自定义指标</div>
+      <div class="metric-value">{{ tracking.counts.custom_indicators }}<span class="metric-unit">个</span></div>
+      <div class="finance-metric-note">按你的口径手工跟踪</div>
+    </div>
+    <div class="metric">
+      <div class="metric-label">已录入指标</div>
+      <div class="metric-value">{{ tracking.counts.observed_indicators }}<span class="metric-unit">个</span></div>
+      <div class="finance-metric-note">有公共或手工的最新值</div>
+    </div>
+    <div class="metric">
+      <div class="metric-label">股票绑定</div>
+      <div class="metric-value">{{ tracking.counts.bindings }}<span class="metric-unit">条</span></div>
+      <div class="finance-metric-note">覆盖 {{ tracking.stock_bindings|length }} 只股票</div>
+    </div>
+  </div>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>常用指标</h2>
+      <span class="section-note">公共源每小时自动抓取；默认日度近 1 年、月度近 5 年。悬停折线可看具体日期和数值；抓取的是最新已发布值，不是盘中实时行情。</span>
+    </div>
+    <div class="finance-trend-toolbar">
+      <nav class="finance-span-tabs" aria-label="趋势区间">
+        {% for option in tracking.span_options %}
+        <a class="pill{% if option.active %} on{% endif %}" href="/finance/tracking?span={{ option.value }}">{{ option.label }}</a>
+        {% endfor %}
+      </nav>
+      {% if tracking.refresh_view.available %}
+      <span class="finance-refresh-badge tag {{ 'confirmed' if tracking.refresh_view.tone == 'ok' else ('draft' if tracking.refresh_view.tone == 'warn' else 'void') }}">公共源刷新</span>
+      {% endif %}
+    </div>
+
+    <div class="finance-refresh">
+      <p class="finance-refresh-line">{{ tracking.refresh_view.summary }}</p>
+      {% if tracking.refresh_view.available and (tracking.refresh_view.failed or tracking.refresh_view.running) %}
+      <p class="finance-refresh-meta">
+        {% if tracking.refresh_view.last_success_display %}最近成功 {{ tracking.refresh_view.last_success_display }}{% endif %}
+        {% if tracking.refresh_view.running %} · {{ tracking.refresh_view.running }} 个源运行中{% endif %}
+        {% if tracking.refresh_view.failed %} · {{ tracking.refresh_view.failed }} 个源失败{% endif %}
+      </p>
+      {% endif %}
+      {% if tracking.refresh_view.available %}
+      <details class="finance-refresh-details">
+        <summary>查看各源刷新状态</summary>
+        <div class="finance-refresh-adapters">
+          {% for item in tracking.refresh_view.adapters %}
+          <div class="finance-refresh-adapter">
+            <strong>{{ item.label }}</strong>
+            <span class="tag {{ 'confirmed' if item.status == 'succeeded' else ('fail' if item.status == 'failed' else 'draft') }}">{{ item.status_label }}</span>
+            <span class="finance-track-meta">
+              {% if item.finished_display %}本次 {{ item.finished_display }}{% endif %}
+              {% if item.last_success_display %} · 最近成功 {{ item.last_success_display }}{% endif %}
+              {% if item.status == 'failed' and item.message %} · {{ item.message }}{% endif %}
+            </span>
+          </div>
+          {% endfor %}
+        </div>
+      </details>
+      {% endif %}
+      <p class="finance-footnote">{{ tracking.refresh_view.note }}</p>
+    </div>
+
+    <div class="finance-track-grid">
+      {% for ind in builtin_indicators %}
+      {{ indicator_card(ind) }}
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>录入观测</h2>
+      <span class="section-note">手工值按日期参与最新值合并；同一天公共值优先于手工值</span>
+    </div>
+    <form method="post" action="/finance/tracking/observations" class="finance-form" autocomplete="off">
+      <div class="finance-form-grid">
+        <label class="finance-field">指标
+          <select name="indicator_key" required>
+            <option value="">选择指标</option>
+            {% for ind in tracking.indicators %}
+            <option value="{{ ind.key }}"{% if observation_form.indicator_key == ind.key %} selected{% endif %}>{{ ind.name }}{% if ind.unit %}（{{ ind.unit }}）{% endif %}</option>
+            {% endfor %}
+          </select>
+          <span class="finance-field-note">内置指标和你的自定义指标都在这里</span>
+        </label>
+        <label class="finance-field">观测日期
+          <input type="date" name="observed_on" value="{{ observation_form.observed_on }}" required>
+        </label>
+        <label class="finance-field">数值
+          <input type="text" name="value" value="{{ observation_form.value }}" inputmode="decimal" required placeholder="例如 0.2 / 431.25 / 2210">
+          <span class="finance-field-note">十进制，最多 10 位小数；负值可用于同比/收益率</span>
+        </label>
+        <label class="finance-field">备注
+          <input type="text" name="note" value="{{ observation_form.note }}" maxlength="200" placeholder="数据口径、来源说明">
+        </label>
+      </div>
+      <div class="finance-form-actions">
+        <button type="submit">保存观测</button>
+      </div>
+    </form>
+    <p class="finance-footnote">公共值保留来源、来源说明和抓取时间；手工值的来源记为 manual。页面显示最新日期，日期相同则公共值优先；更晚日期的手工值可以覆盖显示。趋势图合并历史公共值与你的手工值：同一天公共值优先，日期较新的手工值可以出现在公共序列之后。公共抓取失败时保留上一次成功值，不会拿旧值冒充新值。</p>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>自定义指标</h2>
+      <span class="section-note">{{ tracking.counts.custom_indicators }} 个；用于找不到合适内置指标的跟踪数据</span>
+    </div>
+    {% if custom_indicators %}
+    <div class="finance-track-grid">
+      {% for ind in custom_indicators %}
+      {{ indicator_card(ind) }}
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">还没有自定义指标。</p>
+    {% endif %}
+    <details class="finance-analysis-edit"{% if indicator_form.name %} open{% endif %}>
+      <summary>新增自定义指标</summary>
+      <form method="post" action="/finance/tracking/indicators" class="finance-form" autocomplete="off">
+        <div class="finance-form-grid">
+          <label class="finance-field">指标名称
+            <input type="text" name="name" value="{{ indicator_form.name }}" maxlength="60" required placeholder="例如 某渠道白酒库存">
+          </label>
+          <label class="finance-field">单位
+            <input type="text" name="unit" value="{{ indicator_form.unit }}" maxlength="20" placeholder="例如 元/瓶、%、天">
+          </label>
+          <label class="finance-field">频率
+            <select name="frequency" required>
+              {% for option in tracking.frequencies %}
+              <option value="{{ option.value }}"{% if indicator_form.frequency == option.value %} selected{% endif %}>{{ option.label }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="finance-field">说明
+            <input type="text" name="description" value="{{ indicator_form.description }}" maxlength="400" placeholder="口径、来源或用途">
+          </label>
+        </div>
+        <div class="finance-form-actions">
+          <button type="submit">保存自定义指标</button>
+        </div>
+      </form>
+    </details>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>股票绑定</h2>
+      <span class="section-note">在个股页绑定/解绑；这里查看各股票关联的跟踪指标和最新值</span>
+    </div>
+    {% if tracking.stock_bindings %}
+    <div class="finance-binding-groups">
+      {% for group in tracking.stock_bindings %}
+      <div class="finance-binding-group">
+        <header class="finance-binding-group-head">
+          <a href="/finance/stock/{{ group.security_code }}"><strong>{{ group.security_name }}</strong> <span class="muted">{{ group.security_code }}</span></a>
+          <span class="finance-track-meta">{{ group.bindings|length }} 个指标</span>
+        </header>
+        <div class="finance-binding-items">
+          {% for b in group.bindings %}
+          <div class="finance-binding-item">
+            <span><strong>{{ b.indicator_name }}</strong>{% if b.note %} <span class="muted">{{ b.note }}</span>{% endif %}</span>
+            <span>{% if b.latest %}{{ b.latest.value }} {{ b.indicator_unit }} <span class="finance-date">{{ b.latest.observed_on }}</span>{% if b.latest.source_label %} <span class="finance-date">· {{ b.latest.source_label }}</span>{% endif %}{% else %}<span class="warn">未录入</span>{% endif %}</span>
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">还没有股票绑定。进入任意个股页，在“关联跟踪指标”里选择指标即可。</p>
+    {% endif %}
+    <p class="finance-footnote">绑定不产生数值；数值来自公共观测或成员手工观测。同一指标可以绑定多只股票，适合宏观或行业序列。</p>
+  </section>
+  {% endif %}
+</div>
+<script>
+(function () {
+  const charts = document.querySelectorAll(".finance-trend-chart");
+  if (!charts.length) return;
+  charts.forEach(function (chart) {
+    const svg = chart.querySelector("svg");
+    const dataNode = chart.querySelector("script.finance-trend-data");
+    const tooltip = chart.querySelector(".finance-trend-tooltip");
+    const hover = chart.querySelector(".finance-trend-hover");
+    const guide = chart.querySelector(".finance-trend-guide");
+    const hoverDot = chart.querySelector(".finance-trend-hover-dot");
+    if (!svg || !dataNode || !tooltip || !hover || !guide || !hoverDot) return;
+    let payload;
+    try { payload = JSON.parse(dataNode.textContent || "{}"); } catch (error) { return; }
+    const points = Array.isArray(payload.points)
+      ? payload.points.filter(function (point) { return point && Number.isFinite(Number(point.x)); })
+      : [];
+    if (!points.length) return;
+    const unit = String(payload.unit || "");
+    function hide() {
+      tooltip.hidden = true;
+      hover.classList.remove("is-visible");
+    }
+    function show(event) {
+      if (!("clientX" in event)) return;
+      const svgRect = svg.getBoundingClientRect();
+      if (!svgRect.width) return;
+      const ratio = Math.max(0, Math.min(1, (event.clientX - svgRect.left) / svgRect.width));
+      const target = ratio * 100;
+      let best = points[0];
+      let distance = Infinity;
+      points.forEach(function (point) {
+        const candidate = Math.abs(Number(point.x) - target);
+        if (candidate < distance) { distance = candidate; best = point; }
+      });
+      const x = Number(best.x);
+      const y = Number(best.y);
+      guide.setAttribute("x1", String(x));
+      guide.setAttribute("x2", String(x));
+      hoverDot.setAttribute("cx", String(x));
+      hoverDot.setAttribute("cy", String(y));
+      hover.classList.add("is-visible");
+      tooltip.textContent = "";
+      const dateLine = document.createElement("div");
+      dateLine.className = "finance-trend-tooltip-date";
+      dateLine.textContent = String(best.observed_on || "");
+      const valueLine = document.createElement("div");
+      valueLine.className = "finance-trend-tooltip-value";
+      valueLine.textContent = String(best.value || "") + (unit ? " " + unit : "");
+      tooltip.appendChild(dateLine);
+      tooltip.appendChild(valueLine);
+      if (best.source_label) {
+        const sourceLine = document.createElement("div");
+        sourceLine.className = "finance-trend-tooltip-source";
+        sourceLine.textContent = String(best.source_label);
+        tooltip.appendChild(sourceLine);
+      }
+      tooltip.hidden = false;
+      const chartRect = chart.getBoundingClientRect();
+      const left = (svgRect.left - chartRect.left) + (x / 100) * svgRect.width;
+      const top = (svgRect.top - chartRect.top) + (y / 32) * svgRect.height;
+      const tipWidth = tooltip.offsetWidth;
+      const tipHeight = tooltip.offsetHeight;
+      const minLeft = tipWidth / 2 + 4;
+      const maxLeft = Math.max(minLeft, chartRect.width - tipWidth / 2 - 4);
+      const clampedLeft = Math.min(Math.max(left, minLeft), maxLeft);
+      let tipTop = top - tipHeight - 8;
+      if (tipTop < 0) tipTop = top + 8;
+      if (tipTop + tipHeight > chartRect.height) tipTop = Math.max(0, chartRect.height - tipHeight - 4);
+      tooltip.style.left = clampedLeft + "px";
+      tooltip.style.top = tipTop + "px";
+    }
+    chart.addEventListener("pointermove", show);
+    chart.addEventListener("pointerdown", show);
+    chart.addEventListener("pointerleave", hide);
+    chart.addEventListener("pointercancel", hide);
+    chart.addEventListener("mouseleave", hide);
+    window.addEventListener("resize", hide);
+    window.addEventListener("scroll", hide, { passive: true });
+  });
+})();
+</script>
+{% endblock %}

@@ -252,7 +252,7 @@ class TurnCase(Base):
         self.assertIn("assistant/message", events)
         self.assertEqual("turn/end", events[-1])
         history = session.conversation_history()
-        self.assertEqual(["user", "assistant"], [item["role"] for item in history])
+        self.assertEqual(["user", "assistant"], [item.role for item in history])
 
 
 class WebCase(Base):
