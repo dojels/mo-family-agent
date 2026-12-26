@@ -723,8 +723,9 @@ class TestBaseTools(unittest.TestCase):
         self.assertIn("白名单", result.message)
 
     def test_file_read_refuses_secret_files(self) -> None:
-        (config.BASE_DIR / ".env").exists()  # 真实项目里就有
-        result = self.call("file", {"path": str(config.BASE_DIR / ".env")})
+        # 开源仓库不发 .env,所以不能依赖仓库里恰好存在这个文件。
+        secret = self._write(".env", "SECRET=1")
+        result = self.call("file", {"path": str(secret)})
         self.assertFalse(result.ok)
         self.assertIn("不允许", result.message)
 
