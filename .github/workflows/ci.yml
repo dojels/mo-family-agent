@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: [main, sync/cloud-20261226]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
