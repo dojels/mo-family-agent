@@ -759,7 +759,8 @@ class TestBaseTools(unittest.TestCase):
     def test_file_list_shows_project_root_by_default(self) -> None:
         result = self.call("file", {"path": str(self.root), "action": "list"})
         self.assertTrue(result.ok)
-        self.assertIn(str(self.root), result.data)
+        # Windows runners can hand out an 8.3 short TEMP path; the tool canonicalizes it.
+        self.assertIn(str(self.root.resolve()), result.data)
 
     def test_image_view_uses_vision_model(self) -> None:
         path = self.root / "receipt.png"
