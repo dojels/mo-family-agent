@@ -1,0 +1,157 @@
+{% extends "base.html" %}
+{% block title %}我的持仓 · 经济数据{% endblock %}
+{% block body %}
+<div class="page wide finance-page">
+
+  {% include "_finance_head.html" %}
+
+  {% if notice %}<section class="card finance-notice"><p>{{ notice }}</p></section>{% endif %}
+  {% if error %}<section class="card accent"><p class="warn">{{ error }}</p></section>{% endif %}
+
+  {% if service_error %}
+  <section class="card accent">
+    <h2>经济服务暂时不可用</h2>
+    <p class="warn">{{ service_error }}</p>
+    <p class="muted">请检查独立经济服务、LA_ECON_SERVICE_URL/TOKEN，以及服务端状态。</p>
+  </section>
+  {% else %}
+  {% set summary = portfolio.summary %}
+  <div class="metric-grid finance-summary">
+    <div class="metric">
+      <div class="metric-label">持仓</div>
+      <div class="metric-value">{{ summary.position_count }}<span class="metric-unit">笔</span></div>
+      <div class="finance-metric-note">{{ summary.security_count }} 只标的</div>
+    </div>
+    <div class="metric">
+      <div class="metric-label">总成本</div>
+      <div class="metric-value">{{ summary.total_cost }}<span class="metric-unit">元</span></div>
+      <div class="finance-metric-note">你录入的总成本（含费用）</div>
+    </div>
+    <div class="metric">
+      <div class="metric-label">市值</div>
+      {% if summary.valuation_complete %}
+      <div class="metric-value">{{ summary.market_value }}<span class="metric-unit">元</span></div>
+      <div class="finance-metric-note">优先自动收盘，缺失时用人工报价</div>
+      {% else %}
+      <div class="metric-value finance-metric-muted">未完整估值</div>
+      <div class="finance-metric-note">{{ summary.missing_price_count }} 个持仓缺报价</div>
+      {% endif %}
+    </div>
+    <div class="metric">
+      <div class="metric-label">浮动盈亏</div>
+      {% if summary.valuation_complete %}
+      <div class="metric-value {{ 'finance-up' if summary.unrealized_pnl_cents >= 0 else 'finance-down' }}">{{ summary.unrealized_pnl }}<span class="metric-unit">元</span></div>
+      <div class="finance-metric-note">{{ summary.unrealized_pnl_pct or '成本为 0，无法算比例' }} · 未实现，不含分红</div>
+      {% else %}
+      <div class="metric-value finance-metric-muted">—</div>
+      <div class="finance-metric-note">缺报价时不做部分汇总</div>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if portfolio.quote_refresh %}
+  <p class="finance-note">自动行情最近一次：{{ portfolio.quote_refresh.scheduled_date }} ·
+    {% if portfolio.quote_refresh.status == 'success' %}成功{% elif portfolio.quote_refresh.status == 'partial' %}部分成功{% elif portfolio.quote_refresh.status == 'failed' %}失败{% elif portfolio.quote_refresh.status == 'skipped' %}未发现新收盘（休市或数据未就绪）{% else %}运行中{% endif %}
+    · 更新 {{ portfolio.quote_refresh.updated }}/{{ portfolio.quote_refresh.requested }} 个持仓
+    {% if portfolio.quote_refresh.failed %}· 失败 {{ portfolio.quote_refresh.failed }} 个{% endif %}
+  </p>
+  {% endif %}
+
+  {% if summary.position_count and not summary.valuation_complete %}
+  <section class="card accent">
+    <h2>组合未完整估值</h2>
+    <p class="warn">有 {{ summary.missing_price_count }} 个持仓没有报价；总市值、浮动盈亏和仓位占比暂不显示。等下一个交易日自动行情，或在价格栏补手工覆盖。</p>
+  </section>
+  {% endif %}
+
+  <section class="card">
+    <div class="section-head">
+      <h2>持仓明细</h2>
+      <span class="section-note">每行是一个证券 + 账户的当前快照；16:10 自动收盘优先，同日手工报价覆盖；成本由你维护，系统不自动算已实现收益</span>
+    </div>
+    {% if portfolio.positions %}
+    <div class="finance-positions">
+      {% for p in portfolio.positions %}
+      <article class="finance-position">
+        <header class="finance-position-head">
+          <div class="finance-position-name">
+            <strong><a href="/finance/stock/{{ p.security_code }}">{{ p.name }}</a></strong> <span class="muted">{{ p.security_code }}</span>
+            {% if not p.is_covered %}<span class="tag">未接入财报库</span>{% endif %}
+            {% if p.account_label %}<span class="tag">{{ p.account_label }}</span>{% endif %}
+            {% if p.priced and p.price_source == 'auto' %}<span class="tag" title="{{ p.price_source_label or '自动收盘' }}">自动收盘</span>{% elif p.priced %}<span class="tag">手工报价</span>{% endif %}
+          </div>
+          <div class="finance-row-actions">
+            <a class="pill" href="/finance?edit={{ p.id }}#position-form">编辑</a>
+            <form method="post" action="/finance/positions/{{ p.id }}/delete">
+              <button class="small danger" type="submit">移除</button>
+            </form>
+          </div>
+        </header>
+        <dl class="finance-facts">
+          <div><dt>份额</dt><dd>{{ p.shares }}</dd></div>
+          <div><dt>总成本</dt><dd>{{ p.cost_total }} 元</dd></div>
+          <div><dt>平均成本</dt><dd>{{ p.avg_cost }} 元/份</dd></div>
+          <div><dt>最新报价</dt><dd>{% if p.priced %}{% if p.price_currency == 'HKD' and p.price_native %}{{ p.price_native }} HKD / {{ p.price }} 元{% else %}{{ p.price }} 元{% endif %} <span class="finance-date">{{ p.price_as_of }}</span>{% if p.price_change_pct %} <span class="{{ 'finance-down' if p.price_change_pct.startswith('-') else 'finance-up' }}">{{ p.price_change_pct }}</span>{% endif %}{% else %}<span class="warn">未报价</span>{% endif %}</dd></div>
+          <div><dt>市值</dt><dd>{% if p.market_value is not none %}{{ p.market_value }} 元{% else %}—{% endif %}</dd></div>
+          <div><dt>浮动盈亏</dt><dd>{% if p.unrealized_pnl is not none %}<span class="{{ 'finance-up' if p.unrealized_pnl_cents >= 0 else 'finance-down' }}">{{ p.unrealized_pnl }} 元（{{ p.unrealized_pnl_pct or '—' }}）</span>{% else %}—{% endif %}</dd></div>
+          <div><dt>仓位占比</dt><dd>{{ p.weight_pct or '—' }}</dd></div>
+          <div><dt>名称来源</dt><dd>{% if p.name_source == 'canonical' %}财报库{% elif p.name_source == 'manual' %}你填写{% else %}代码{% endif %}</dd></div>
+        </dl>
+        {% if p.note %}<p class="finance-note">{{ p.note }}</p>{% endif %}
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">还没有持仓。先在下面添加一条；没有报价的持仓会明确显示“未完整估值”。</p>
+    {% endif %}
+  </section>
+
+  <section class="card" id="position-form">
+    <div class="section-head">
+      <h2>{% if edit_id %}编辑持仓{% else %}添加持仓{% endif %}</h2>
+      <span class="section-note">代码 6 位；已入库的 3 只会自动使用规范名称</span>
+    </div>
+    <form method="post" action="/finance/positions" class="finance-form" autocomplete="off">
+      <input type="hidden" name="position_id" value="{{ form.position_id }}">
+      <div class="finance-form-grid">
+        <label class="finance-field">证券代码
+          <input type="text" name="security_code" value="{{ form.security_code }}" required pattern="[0-9]{5,6}" maxlength="6" inputmode="numeric"{% if edit_id %} readonly{% endif %}>
+          <span class="finance-field-note">A 股/ETF 6 位；港股 5 位</span>
+        </label>
+        <label class="finance-field">名称（未入库标的填）
+          <input type="text" name="display_name" value="{{ form.display_name }}" maxlength="40" placeholder="例如 某新能源公司">
+          <span class="finance-field-note">已入库标的按规范名称显示</span>
+        </label>
+        <label class="finance-field">账户（可选）
+          <input type="text" name="account_label" value="{{ form.account_label }}" maxlength="40" placeholder="默认账户">
+        </label>
+        <label class="finance-field">份额（股/份）
+          <input type="text" name="shares" value="{{ form.shares }}" required inputmode="numeric" placeholder="800">
+          <span class="finance-field-note">正整数</span>
+        </label>
+        <label class="finance-field">总成本（元，含费用）
+          <input type="text" name="cost_total" value="{{ form.cost_total }}" required inputmode="decimal" placeholder="20552.00">
+          <span class="finance-field-note">最多 2 位小数</span>
+        </label>
+        <label class="finance-field">手工覆盖价（元，可空）
+          <input type="text" name="price" value="{{ form.price }}" inputmode="decimal" placeholder="不填则使用自动收盘">
+          <span class="finance-field-note">不填 = 保持当前有效报价；填了 = 新增/更新同日手工覆盖</span>
+        </label>
+        <label class="finance-field">手工覆盖报价日期
+          <input type="date" name="price_date" value="{{ form.price_date }}">
+          <span class="finance-field-note">只有填了手工覆盖价才生效</span>
+        </label>
+        <label class="finance-field finance-field-wide">备注
+          <input type="text" name="note" value="{{ form.note }}" maxlength="200" placeholder="持有理由、仓位备注">
+        </label>
+      </div>
+      <div class="finance-form-actions">
+        <button type="submit">{{ '保存修改' if edit_id else '添加持仓' }}</button>
+        {% if edit_id %}<a class="pill" href="/finance#position-form">取消编辑</a>{% endif %}
+      </div>
+    </form>
+    <p class="finance-footnote">这里记录的是当前持仓快照：份额和总成本由你维护，修改会保留历史。每工作日 16:10 自动取双源收盘价，腾讯按 CFETS 港币/人民币中间价折算；手工价只在同日覆盖或自动报价缺失时使用。不自动交易、不自动算已实现收益和分红。</p>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

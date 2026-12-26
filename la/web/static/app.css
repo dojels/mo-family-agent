@@ -1062,6 +1062,17 @@ td.act { display: flex; gap: 6px; flex-wrap: wrap; }
 .msg { margin-bottom: 16px; display: flex; flex-direction: column; }
 .msg .who { display: none; }
 .msg .body { font-size: 15.5px; line-height: 1.68; }
+/* ⭐ D196:消息时间。用事件时间渲染(服务端),不是浏览器本地时钟;
+   字号小、对比低,是为了让"时间"可查而不抢对话本身的视觉。 */
+.msg .msg-time {
+  margin-top: 4px;
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+.msg.user .msg-time { text-align: right; }
 
 /* 我:右侧蓝色气泡(iMessage) */
 .msg.user { align-items: flex-end; }

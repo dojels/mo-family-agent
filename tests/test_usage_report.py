@@ -488,6 +488,71 @@ class EventTypeCase(TempDataCase):
         self.assertFalse(SURFACE_DEFAULT["web/usage"], "联网请求账不该进对话投影")
 
 
+class SourceCase(TempDataCase):
+    """九、D195:按来源分账 —— 看图 / 摘要 / 子代理这些调用以前一条都不记。
+
+    ⚠️ 这一组守两条:
+       1. 输出 token **已经包含思考**,completion 不再加 reasoning(否则会凭空多出一截);
+       2. 旧账没有 source 字段,要单列成「未标注」,不许混进主对话。
+    """
+
+    def add_usage(self, *, source: str | None = "chat", prompt: int = 100,
+                  hit: int = 60, miss: int = 40, out: int = 10,
+                  reasoning: int = 0, hour: int = 10) -> None:
+        data = {
+            "step": 0, "tools_sent": True,
+            "prompt_tokens": prompt, "completion_tokens": out,
+            "total_tokens": prompt + out,
+            "cache_hit_tokens": hit, "cache_miss_tokens": miss,
+            "reasoning_tokens": reasoning,
+        }
+        if source is not None:
+            data["source"] = source
+        self.add("llm/usage", "2026-10-16T%02d:00:00+08:00" % hour, data)
+
+    def test_source_breakdown_groups_calls(self) -> None:
+        self.add_usage(source="chat", out=10, hour=10)
+        self.add_usage(source="chat", out=20, hour=11)
+        self.add_usage(source="vision", out=30, hour=12)
+        self.add_usage(source="summary", out=40, hour=13)
+        report = self.report()
+        rows = {row.label: row for row in report.sources}
+        self.assertEqual(rows["主对话"].calls, 2)
+        self.assertEqual(rows["主对话"].completion_tokens, 30)
+        self.assertEqual(rows["看图 / 页面截图"].calls, 1)
+        self.assertEqual(rows["看图 / 页面截图"].completion_tokens, 30)
+        self.assertEqual(rows["记忆摘要"].completion_tokens, 40)
+        # 合计仍然是全部调用之和(来源分组不改总量)
+        self.assertEqual(report.totals.completion_tokens, 100)
+        self.assertEqual(report.totals.calls, 4)
+
+    def test_reasoning_is_a_subset_not_added_again(self) -> None:
+        """⭐ 实机口径:completion=77、reasoning=64、正文≈13 —— 两列不相加。"""
+        self.add_usage(out=100, reasoning=60)
+        report = self.report()
+        self.assertEqual(report.totals.completion_tokens, 100, "输出不能把思考再加一遍")
+        self.assertEqual(report.totals.reasoning_tokens, 60)
+        said = any("已经包含思考" in note and "不相加" in note for note in report.notes)
+        self.assertTrue(said, "页面必须写明思考已含在输出里,否则又会被当成统计少了")
+
+    def test_legacy_usage_without_source_is_marked(self) -> None:
+        self.add_usage(source=None, out=10)
+        self.add_usage(source="vision", out=20, hour=11)
+        report = self.report()
+        rows = {row.label: row for row in report.sources}
+        self.assertIn("未标注", "".join(rows))
+        legacy = next(row for row in report.sources if row.key == "")
+        self.assertEqual(legacy.calls, 1)
+        self.assertTrue(any("没有来源标签" in note for note in report.notes))
+
+    def test_source_order_puts_chat_first(self) -> None:
+        self.add_usage(source="vision", hour=10)
+        self.add_usage(source="chat", hour=11)
+        self.add_usage(source="adjudicate", hour=12)
+        labels = [row.label for row in self.report().sources]
+        self.assertEqual(labels[0], "主对话")
+
+
 class ReportPageCase(TempDataCase):
     """八、页面本身:能开、时段能切、口径写在脸上。
 
@@ -546,6 +611,22 @@ class ReportPageCase(TempDataCase):
         self.assertIn("llm/usage", body)
         self.assertIn("tool/result", body)
         self.assertIn("只读", body, "纯读这条纪律要写在脸上")
+
+    def test_page_shows_the_source_table_and_the_thinking_note(self) -> None:
+        """D195:有来源的数据才能显出这张表;思考口径必须写在页面上。"""
+        self.add("llm/usage", "2026-10-16T10:00:00+08:00", {
+            "step": 0, "tools_sent": True, "source": "vision",
+            "prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140,
+            "cache_hit_tokens": 60, "cache_miss_tokens": 40, "reasoning_tokens": 25,
+        })
+        # 默认区间是"最近 7 天"(相对真实现在),所以这里要显式给一段包含它的区间。
+        body = self.client().get(
+            "/report?period=custom&start=2026-10-11&end=2026-10-16"
+        ).text
+        self.assertIn("钱花在哪一类调用上", body)
+        self.assertIn("输出 token(含思考)", body)
+        self.assertIn("已经包含思考", body)
+        self.assertIn("看图 / 页面截图", body)
 
 
 if __name__ == "__main__":  # pragma: no cover

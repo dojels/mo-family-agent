@@ -482,7 +482,7 @@ def _spec(
     budget: int = 800,
     timeout_ms: int = 8000,
     writes: bool = False,
-    blocking: bool = False,
+    blocking: bool = False, offload: bool = False,
 ) -> ToolSpec:
     """与 base/tools.py::_spec 同一形状。
 
@@ -500,7 +500,7 @@ def _spec(
         required=required,
         category=CATEGORY_TASK,
         writes=writes,
-        blocking=blocking,
+        blocking=blocking, offload=offload,
         params=params,
     )
 
@@ -1050,7 +1050,7 @@ def build_html_tools(
                 replace_all={"type": "boolean", "description": "只在 action=patch 用:old_string 命中多处时是否全改(默认 false)"},
             ),
             required=(),
-            budget=6000, timeout_ms=30000, writes=True, blocking=True,
+            budget=6000, timeout_ms=30000, writes=True, blocking=True, offload=True,
         ),
         # ⭐ D140:看自己写的页面。它是**只读**的(不动产物、不动素材),所以 writes=False。
         #    timeout 给到 60 秒:Chrome 冷启动 + 页面渲染实测 2~5 秒,留足余量;

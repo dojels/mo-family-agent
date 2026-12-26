@@ -26,7 +26,9 @@ from la.agent.session import MemorySession
 from la.base.phases import PHASE_ANSWER, CircuitBreaker
 from la.llm.client import ToolCall
 from la.llm.fake import FakeClient
+from la.llm.usage_ledger import SOURCE_SUMMARY
 from la.memory.store import MemoryStore
+from la.memory.summarize import LLMSummarizer
 from la.storage import db
 from la.storage.migrations import MIGRATIONS_ASSISTANT, MIGRATIONS_MEMORY
 from la.tools.registry import CODE_READ_ONLY
@@ -115,6 +117,34 @@ class SessionCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1].data.get("via"), "manual", "手动压缩要留痕")
         self.assertEqual(events[-1].data.get("summary_id"), result["summary_id"])
 
+    async def test_llm_summarizer_usage_event_is_not_instability(self) -> None:
+        """⭐ 回归:摘要调用自己的账本事件不能把压缩判成 unstable。
+
+        LLMSummarizer 用真实模型生成摘要时,usage_sink 会往**同一个会话**写一条
+        `llm/usage`(surface=False)。稳定性校验若比对原始 last_seq,这条账每次都
+        让 seq 变化 → 真实模型下**每次压缩都跳过**,用户只看到"不稳定"(unstable)。
+        fake 模式的摘要不调模型,所以以前整套测试都发现不了。
+        """
+        seed_history(self.store, pairs=12)
+        session = self.new_session()
+        # 与真实装配一致:手动把 summarizer 换成会调模型的那个(fake 模式默认是抽取式)。
+        session.summarizer = LLMSummarizer(session.client, make_settings())
+
+        result = await session.compact_manual()
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "compacted")
+        self.assertEqual(self.summaries(), 1)
+        usage = [
+            item for item in self.store.events("s1")
+            if item.type == "llm/usage" and item.data.get("source") == SOURCE_SUMMARY
+        ]
+        self.assertEqual(len(usage), 1, "摘要那次模型调用必须照常落账")
+        self.assertFalse(
+            [item for item in self.store.events("s1") if item.type == "compaction/skipped"],
+            "观测事件(llm/usage)不该被当成对话区间在长大",
+        )
+
     async def test_manual_compaction_without_a_range_is_a_clear_noop(self) -> None:
         seed_history(self.store, pairs=2)  # 只有 4 条,低于"保留最近 6 条"
         session = self.new_session()
@@ -156,7 +186,7 @@ class SessionCase(unittest.IsolatedAsyncioTestCase):
         events = session._uncompacted_events()
         self.assertEqual(
             sum(session._conversation_tokens(event) for event in events),
-            config.estimate_messages_tokens(session.conversation_history()),
+            session._history_tokens(),
         )
 
     async def test_tool_result_events_do_not_make_compaction_stop_early(self) -> None:

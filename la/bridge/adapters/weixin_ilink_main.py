@@ -87,6 +87,32 @@ def _start_study_push(adapter, settings):
     return pusher, task
 
 
+def _start_finance_push(adapter, settings):
+    """长任务结果直接推回原成员；最终答复不经过主模型。"""
+    if not settings.econ_service_url or not settings.econ_service_token:
+        _log("经济服务未配置:不启动长任务结果回传")
+        return None, None
+    from ...domain.finance_service import FinanceServiceClient
+    from ...memory.store import MemoryStore
+    from ...storage import db
+
+    from ..finance_push import FinancePusher
+
+    memory_conn = db.connect_memory()
+    assistant_conn = db.connect_assistant()
+    pusher = FinancePusher(
+        assistant_conn,
+        MemoryStore(memory_conn),
+        client=FinanceServiceClient.from_settings(settings),
+        send_to=adapter.push_text_to_member,
+        settings=settings,
+        log=_log,
+    )
+    task = asyncio.create_task(pusher.run_forever())
+    _log("经济长任务回传:已挂上(每 " + str(int(pusher.interval_s)) + " 秒看一次待回传队列)")
+    return pusher, task
+
+
 async def _run(args: argparse.Namespace) -> int:
     settings = config.get_settings()
     adapter: ILinkAdapter | None = None
@@ -94,6 +120,8 @@ async def _run(args: argparse.Namespace) -> int:
     pusher = None
     push_task: asyncio.Task | None = None
     study_task: asyncio.Task | None = None
+    finance_pusher = None
+    finance_task: asyncio.Task | None = None
     try:
         # 先造 adapter 再造 bridge:adapter 的 transport 要交给 bridge
         adapter = ILinkAdapter(bridge=None, log=_log, account=args.account)
@@ -129,6 +157,10 @@ async def _run(args: argparse.Namespace) -> int:
             # --once 是冒烟(只拉一轮就退出),挂上也没意义。
             pusher, push_task = _start_reminder_push(adapter, settings)
             _, study_task = _start_study_push(adapter, settings)
+            try:
+                finance_pusher, finance_task = _start_finance_push(adapter, settings)
+            except Exception as exc:  # noqa: BLE001 - 经济回传挂不上不能拖死微信主通道
+                _log("经济长任务回传启动失败(微信对话继续):" + type(exc).__name__ + " " + str(exc)[:200])
         await adapter.run_forever(max_polls=max_polls)
         return 0
     except KeyboardInterrupt:
@@ -136,7 +168,7 @@ async def _run(args: argparse.Namespace) -> int:
         _log("收到 Ctrl+C,退出")
         return 0
     finally:
-        for task in (push_task, study_task):
+        for task in (push_task, study_task, finance_task):
             if task is None:
                 continue
             task.cancel()
@@ -148,6 +180,8 @@ async def _run(args: argparse.Namespace) -> int:
                 pass
         if pusher is not None:
             pusher.close()
+        if finance_pusher is not None:
+            finance_pusher.close()
         if adapter is not None:
             _log("统计:" + str(adapter.stats))
             await adapter.aclose()

@@ -161,7 +161,7 @@
 {# 对话滚动区 #}
 <div class="chat-body" id="chat-body">
   <div class="chat-inner">
-    <div id="log" class="chat">
+    <div id="log" class="chat" data-last-seq="{{ history_last_seq or 0 }}">
       {# 已落盘的历史:刷新之后它还在。这一步不经过模型,也不改任何数据。 #}
       {% if history_more and history_more > 0 %}
       <p class="history-note">下面是最近 {{ history|length }} 条,更早的 {{ history_more }} 条仍在本机归档里(见「记忆」页)。</p>
@@ -177,6 +177,8 @@
             {{ render_markdown(item.content) | safe }}
           {%- endif -%}
         </div>
+        {# ⭐ D196:时间来自事件,页面不解析模型文本;格式与历史前缀同源。 #}
+        {% if item.at %}<time class="msg-time" datetime="{{ item.at }}" title="{{ item.at }}">{{ item.at | display_time }}</time>{% endif %}
       </div>
       {% endfor %}
     </div>
@@ -223,6 +225,6 @@
 </form>
 
 <template id="bubble">
-  <div class="msg"><div class="who"></div><div class="body"></div></div>
+  <div class="msg"><div class="who"></div><div class="body"></div><time class="msg-time" hidden></time></div>
 </template>
 {% endblock %}

@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import time
 from dataclasses import dataclass, field
@@ -51,8 +52,10 @@ USER_WAIT_TOOLS = frozenset({
 
 #: 即使只读也**不自动重试**的工具:
 #:   * 等用户的 —— 超时的含义是"用户没回答",重试等于把同一个问题再弹一次(还白等一轮);
-#:   * spawn_sub_agents —— 一次要跑最多 4 个子代理,重试=白花一倍钱,而且它内部已经按代理做了失败隔离。
-NO_AUTO_RETRY_TOOLS = USER_WAIT_TOOLS | {"spawn_sub_agents"}
+#:   * spawn_sub_agents —— 一次要跑最多 4 个子代理,重试=白花一倍钱,而且它内部已经按代理做了失败隔离;
+#:   * file —— 它现在会走 OCR(D191,按页计费)。超时重试等于把同一份文件**再传一遍、可能再扣一次钱**,
+#:     而且它本来就是最长 120 秒的慢操作,再来一次会把整轮拖到 4 分钟。让模型自己决定要不要重读。
+NO_AUTO_RETRY_TOOLS = USER_WAIT_TOOLS | {"spawn_sub_agents", "finance_agent", "file"}
 
 CODE_UNKNOWN_TOOL = "UNKNOWN_TOOL"
 CODE_BAD_PARAMS = "BAD_PARAMS"
@@ -145,6 +148,9 @@ class ToolSpec:
     #: 判定口径有测试钉着(tests/test_tool_timeout.py):标称超时 ≥8s 的工具,
     #: 要么 handler 里真有 await,要么必须显式标 blocking=True。
     blocking: bool = False
+    #: 允许在工具线程里执行(仅当注册表已 enable_thread_offload；调用方负责保证
+    #: SQLite 连接跨线程可用且严格串行)。只给"整段同步重活"的工具标它。
+    offload: bool = False
     #: 中文说法 / 领域 / 前端 kind。空值由 tools/metadata.py 补齐(单一真源);
     #: 仍留字段是为了少数工具在注册处就地覆盖。
     title: str = ""
@@ -199,6 +205,7 @@ class ToolRegistry:
         direct_write: bool = False,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         guard: Callable[[ToolSpec, dict[str, Any]], str | None] | None = None,
+        offload_blocking: bool = False,
     ) -> None:
         self._tools: dict[str, ToolSpec] = {}
         self._audit_sink = audit_sink
@@ -212,6 +219,15 @@ class ToolRegistry:
         # 参数级守卫(唤醒会话用):在 read_only / risk 之前判,所以**读工具也能被拦**
         # (ask_user 就是读工具)。返回 None = 放行,返回字符串 = 拒绝理由。
         self._guard = guard
+        self._offload_blocking = bool(offload_blocking)
+
+    def enable_thread_offload(self) -> None:
+        """允许标了 offload 的工具在工作线程执行。
+
+        ⚠️ 只由 Web 聊天、微信桥接、唤醒跑批这些**连接已声明 check_same_thread=False**
+            且严格串行使用连接的入口开启；CLI 默认仍同步执行。
+        """
+        self._offload_blocking = True
 
     # -- 注册 -------------------------------------------------------------
     def register(self, spec: ToolSpec) -> None:
@@ -353,9 +369,15 @@ class ToolRegistry:
         failed = ToolResult(False, name, error_code=CODE_HANDLER_ERROR, message="未执行")
         for attempt in range(1, attempts + 1):
             try:
-                raw = await asyncio.wait_for(
-                    spec.handler(params or {}), timeout=spec.timeout_ms / 1000.0
-                )
+                pending = self._call_handler(spec, params or {})
+                if spec.offload and self._offload_blocking and spec.writes:
+                    # 写工具进了线程就无法被取消：等到它真的结束再返回，避免"已经报超时,
+                    # 后台线程还在写库/写文件"。超时在这里只作为预算记账(见 _finish)。
+                    raw = await pending
+                else:
+                    raw = await asyncio.wait_for(
+                        pending, timeout=spec.timeout_ms / 1000.0
+                    )
             except asyncio.TimeoutError:
                 failed = ToolResult(
                     False, name, error_code=CODE_TIMEOUT,
@@ -397,6 +419,27 @@ class ToolRegistry:
             break
         return self._finish(failed, started, actor, session_id, params)
 
+    async def _call_handler(self, spec: ToolSpec, params: dict[str, Any]) -> Any:
+        """执行 handler；标了 offload 且注册表允许时，整段异步 handler 放到工作线程。
+
+        ⚠️ 不能只把 `spec.handler()` 丢进 to_thread：它是 `async def`，那样只会得到
+        一个没被 await 的 coroutine。这里在工作线程里自己起 event loop 跑完它；
+        线程里的 `asyncio.to_thread`（file 的 OCR）照常可用。
+        ⚠️ 线程跑起来就无法被 wait_for 真正取消：只读工具超时后主循环会立刻恢复，
+        但线程可能还在读文件；写工具因此不套 wait_for，等它跑完再返回，避免超时后
+        后台继续改库。这是"不冻结用户界面"与"写操作不失控"之间的取舍。
+        """
+        if not (spec.offload and self._offload_blocking):
+            return await spec.handler(params)
+
+        def run_in_thread() -> Any:
+            result = spec.handler(params)
+            if inspect.isawaitable(result):
+                return asyncio.run(result)
+            return result
+
+        return await asyncio.to_thread(run_in_thread)
+
     def _post_process(self, raw: Any, spec: ToolSpec) -> tuple[Any, bool]:
         """脱敏 + 按预算剪裁。**递归处理 dict/list**。
 
@@ -420,12 +463,19 @@ class ToolRegistry:
     ) -> ToolResult:
         result.duration_ms = (time.perf_counter() - started) * 1000.0
         spec = self.get(result.tool)
-        if spec is not None and spec.blocking and result.duration_ms > spec.timeout_ms:
+        offloaded = bool(spec is not None and spec.offload and self._offload_blocking)
+        # 卸载后的只读工具超时会被 wait_for 拦下(结果=超时,不会走到这里);
+        # 卸载后的**写**工具不套 wait_for,跑完才回——这里仍要给超预算留痕。
+        if (spec is not None and spec.blocking
+                and (not offloaded or spec.writes)
+                and result.duration_ms > spec.timeout_ms):
             # 不可抢占的工具:wait_for 对它无效,标称超时只是"预算"。
             # 超出就记一笔 —— 生产上从来没有任何一条超时记录(D105),得先有尺子。
             logger.warning(
-                "工具 %s 不可抢占且超出标称超时:%.0fms > %dms(事件循环被独占的时长)",
+                "工具 %s 超出标称超时:%.0fms > %dms(%s)",
                 result.tool, result.duration_ms, spec.timeout_ms,
+                "已在线程中执行,未占用事件循环" if offloaded
+                else "不可抢占,事件循环被它占用了",
             )
             self._emit(
                 "tool_over_budget", tool=result.tool, budget_ms=spec.timeout_ms,

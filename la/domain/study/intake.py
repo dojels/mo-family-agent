@@ -415,6 +415,13 @@ class IntakeService:
             "reason": "",
             "handled": material.handled,
             "message": "",
+            # ⭐ 2026-12-01(D189):"不是题目"不再是一句话就结束的终点。
+            #    handoff=True 表示"这张图得交给对话去接"(它是什么、上面有什么),
+            #    由渠道层决定起不起一轮 —— 领域层只说事实,不说"你要不要做点什么"。
+            "handoff": False,
+            "kind": "",
+            "summary": "",
+            "parsed": False,
         }
         if not material.is_image:
             service.mark(material.id, handled=HANDLED_STORED, note="不是图片,先留档")
@@ -449,8 +456,10 @@ class IntakeService:
         result = self.recognize_candidate(candidate.id, solve=solve)
         outcome["recognized"] = 1 if result.ok else 0
         outcome["is_problem"] = bool(result.is_problem)
+        outcome["parsed"] = bool(result.parsed)
         outcome["error"] = result.error
         outcome["reason"] = result.reason
+        outcome["kind"] = result.kind
 
         accepted: list[dict[str, Any]] = []
         if result.ok and auto_accept:
@@ -469,6 +478,10 @@ class IntakeService:
             # ⭐ "模型看过,并判断这不是题目"与"识别失败"是两件事:
             #    前者是**正常结果**(一只猫的照片),后者才需要用户重拍。
             handled = HANDLED_STORED
+            # ⭐ 2026-12-01(D189):不是题目也要交接 —— 它已经看出这张图是什么了,
+            #    别让这份判断停在"已留档"。摘要直接给下一环用(不重复调视觉模型)。
+            outcome["handoff"] = True
+            outcome["summary"] = result.reason
         elif result.ok:
             handled = HANDLED_STORED      # 认出来了,但按要求没有自动录
         else:
@@ -1466,11 +1479,22 @@ def render_ingest_result(outcome: dict[str, Any], material: Any = None) -> str:
             + ("(" + error + ")" if error else "")
             + "。可以重拍一张更清楚的,或到电脑上手工补录 —— 原图已经存好了。"
         )
-    reason = str(outcome.get("reason") or error or "").strip()
+    reason = str(outcome.get("reason") or error or "").strip().rstrip("。")
+    # ⭐ 2026-12-01(D189):原文案是"已留档,没有录进错题本" —— 那是把**错题本当默认**,
+    #    同时替用户关上了门:除了"没录进去"什么都没说。
+    # ⚠️ 认出是什么之后**不再说"不是题目"**:那句话只是错题本的视角,对着一张标准文档 /
+    #    发票 / 截图反复说"这不是题目",用户听到的是"又在拿错题本套我"(2026-12-01 真机)。
+    #    "识别失败"仍然分开说 —— 那时该重拍。
+    if outcome.get("parsed") is False and error:
+        return (
+            "照片收到了(素材 #" + str(mid) + "),这次没认出来"
+            + (":" + reason if reason else "")
+            + "。已留档;要我再试一次,或者直接告诉我该拿它做什么。"
+        )
     return (
-        "照片收到了(素材 #" + str(mid) + "),这张看着不是题目"
-        + (":" + reason if reason else "")
-        + "。已留档,没有录进错题本。"
+        "照片收到了(素材 #" + str(mid) + ")"
+        + (":" + reason + "。" if reason else "。")
+        + "已留档;要拿它做点什么(提取文字表格、总结、拍照转写、存到某处),说一声。"
     )
 
 

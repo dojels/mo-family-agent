@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import os
 import unittest
+from unittest.mock import patch
 
 from la import config
 from la.agent.session import MemorySession
@@ -73,6 +74,35 @@ class MergedToolsCase(unittest.TestCase):
             assistant_conn=db.connect_assistant(),
         )
         self.specs = {spec.name: spec for spec in self.session.registry.specs()}
+
+    def test_finance_agent_pending_registration_uses_real_callback(self):
+        from la.domain.finance_service import FinanceServicePending
+        from la.tools import finance_agent as finance_agent_module
+
+        self.session.surface = "weixin"
+        self.session.member_id = 1
+
+        async def pending(question, **kwargs):
+            raise FinanceServicePending("仍在处理", job_id="job-wire-test")
+
+        with patch.object(finance_agent_module, "ask_finance_service", pending):
+            reply = asyncio.run(
+                self.specs["finance_agent"].handler({"question": "我的持仓"})
+            )
+        self.assertIn("job-wire-test", reply)
+        conn = db.connect_assistant()
+        try:
+            row = conn.execute(
+                "select econ_job_id, member_id, session_id, surface "
+                "from econ_pending_results where econ_job_id = ?",
+                ("job-wire-test",),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(
+            tuple(row), ("job-wire-test", 1, self.session.session_id, "weixin")
+        )
 
     def tearDown(self) -> None:
         try:
@@ -199,7 +229,29 @@ class MergedToolsCase(unittest.TestCase):
         "两个维度"(时长 / 距离 / 个数)与"一个都没给先问、不算消耗"。实测
         **39,175** 字符、43 个工具;BUDGET_TOOLS 同步 9,780 → 9,850。
 
-        这条测试仍然有用:它挡的是**没经过拍板的悄悄膨胀** —— 超过 39,250
+        ⚠️ 2026-12-01(D189):39,250 → **39,450**。quiz_write 多一个 action=intake
+        (整张图送回识别流水线)与它的参数说明。实测 **39,347** 字符、43 个工具;
+        BUDGET_TOOLS 同步 9,850 → 9,900。
+
+        ⚠️ 2026-12-03(D193):39,500 → **39,650**。file 的说明补上"长文档要分段读"
+        (offset 对 docx/pdf 也生效、抽取只做一次)。实测 **39,560** 字符、43 个工具;
+        BUDGET_TOOLS 同步 9,900 → 9,950。
+
+        ⚠️ 2026-12-12(D196):39,650 → **40,650**。新增 duration(时间算术)与 interval
+        (进行中区间)—— 用户点名要的"时间上下文",不是合并退化。实测 **40,571**
+        字符、45 个工具;BUDGET_TOOLS 同步 9,950 → 10,147。
+
+        ⚠️ 2026-12-01(D191):39,450 → **39,500**。file 的说明改口:扫描件与图片会
+        自动过 OCR(并写明会花钱、文件会上传)。实测 **39,401** 字符、43 个工具;
+        BUDGET_TOOLS 同步 9,900 → 9,950。
+
+        ⚠️ 2026-12-17:新增 finance_agent(经济智能体子代理),实测 **41,108** 字符、
+        46 个工具;基线随后调到 41,150,工具数上限 46。
+        ⚠️ 2026-12-19(D201):wire 去掉 `default: null` 后实测 **39,425** 字符
+        (工具数仍 46、参数与说明未变);基线随实收缩到 **39,480**,BUDGET_TOOLS
+        同步 10,281 → 9,861。
+
+        这条测试仍然有用:它挡的是**没经过拍板的悄悄膨胀** —— 超过 39,480
         就说明又加了东西,那时该做的是复核 config.BUDGET_TOOLS 并记账。
         """
         import json
@@ -207,10 +259,10 @@ class MergedToolsCase(unittest.TestCase):
         from la.llm.tools import build_tool_catalog
 
         blob = json.dumps(build_tool_catalog(self.session.registry.specs()), ensure_ascii=False)
-        self.assertLess(len(blob), 39250,
-                        "工具集又变大了(合并+笔记域+删除动作之后的基线 39,250 字符):" + str(len(blob)))
-        self.assertLessEqual(len(self.session.registry.specs()), 45,
-                             "工具数超出基线(合并 + 笔记域 = 45):先看看是不是又加了域")
+        self.assertLess(len(blob), 39480,
+                        "工具集又变大了(D201 后的基线 39,480 字符):" + str(len(blob)))
+        self.assertLessEqual(len(self.session.registry.specs()), 46,
+                             "工具数超出基线(加入经济智能体 = 46):先看看是不是又加了域")
 
 
 if __name__ == "__main__":

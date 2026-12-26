@@ -1,0 +1,198 @@
+{% extends "base.html" %}
+{% block title %}投资收入 · 经济数据{% endblock %}
+{% block body %}
+<div class="page wide finance-page">
+
+  {% include "_finance_head.html" %}
+
+  {% if notice %}<section class="card finance-notice"><p>{{ notice }}</p></section>{% endif %}
+  {% if error %}<section class="card accent"><p class="warn">{{ error }}</p></section>{% endif %}
+
+  {% if service_error %}
+  <section class="card accent">
+    <h2>经济服务暂时不可用</h2>
+    <p class="warn">{{ service_error }}</p>
+    <p class="muted">请检查独立经济服务、LA_ECON_SERVICE_URL/TOKEN，以及服务端状态。这里不会在 la 内回退计算。</p>
+  </section>
+  {% else %}
+  <div class="metric-grid finance-summary">
+    <div class="metric">
+      <div class="metric-label">投资收入（已实现口径）</div>
+      <div class="metric-value">{{ income.summary.investment_income }}<span class="metric-unit">元</span></div>
+      <div class="finance-metric-note">已实现盈亏 + 分红净额；不含当前浮动盈亏</div>
+    </div>
+    <div class="metric">
+      <div class="metric-label">已实现盈亏</div>
+      <div class="metric-value">{{ income.summary.realized_pnl }}<span class="metric-unit">元</span></div>
+      <div class="finance-metric-note">卖出净收入 − 加权平均成本</div>
+    </div>
+    <div class="metric">
+      <div class="metric-label">分红净额</div>
+      <div class="metric-value">{{ income.summary.dividend_net }}<span class="metric-unit">元</span></div>
+      <div class="finance-metric-note">分红金额扣除费用和税费</div>
+    </div>
+    <div class="metric">
+      <div class="metric-label">交易笔数</div>
+      <div class="metric-value">{{ income.summary.transaction_count }}<span class="metric-unit">笔</span></div>
+      <div class="finance-metric-note">费用合计 {{ income.summary.fees }} 元 · 税费合计 {{ income.summary.taxes }} 元</div>
+    </div>
+  </div>
+
+  <section class="card tinted">
+    <div class="section-head">
+      <h2>按证券汇总</h2>
+      <span class="section-note">已实现口径，关闭的持仓也会保留历史已实现与分红</span>
+    </div>
+    {% if income.securities %}
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>证券</th><th>流水持仓</th><th>剩余成本</th><th>已实现</th><th>分红净额</th><th>投资收入</th></tr></thead>
+        <tbody>
+          {% for item in income.securities %}
+          <tr>
+            <td><a href="/finance/stock/{{ item.security_code }}">{{ item.display_name or item.security_code }}</a> <span class="muted">{{ item.security_code }}</span></td>
+            <td>{{ item.shares }}</td>
+            <td>{{ item.cost_total }} 元</td>
+            <td>{{ item.realized_pnl }}</td>
+            <td>{{ item.dividend_net }}</td>
+            <td><strong>{{ item.investment_income }}</strong></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="muted">还没有交易流水。登记买入、卖出或分红后，这里会按加权平均口径重算。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>流水持仓</h2>
+      <span class="section-note">按账户分开计算成本；不会改动“我的持仓”里的人工快照</span>
+    </div>
+    {% if income.holdings %}
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>证券</th><th>账户</th><th>份额</th><th>剩余成本</th><th>平均成本</th><th>已实现</th><th>分红净额</th></tr></thead>
+        <tbody>
+          {% for item in income.holdings %}
+          <tr>
+            <td><a href="/finance/stock/{{ item.security_code }}">{{ item.display_name or item.security_code }}</a> <span class="muted">{{ item.security_code }}</span></td>
+            <td>{{ item.account_label or '默认' }}</td>
+            <td>{{ item.shares }}</td>
+            <td>{{ item.cost_total }} 元</td>
+            <td>{{ item.avg_cost }} 元/份</td>
+            <td>{{ item.realized_pnl }}</td>
+            <td>{{ item.dividend_net }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="muted">目前没有仍持有的流水持仓。</p>
+    {% endif %}
+  </section>
+
+  <section class="card" id="transaction-form">
+    <div class="section-head">
+      <h2>登记交易</h2>
+      <span class="section-note">手工录入；买入/卖出填份额和价格，分红只填分红金额</span>
+    </div>
+    <form method="post" action="/finance/income/transactions" class="finance-form" autocomplete="off">
+      <div class="finance-form-grid">
+        <label class="finance-field">类型
+          <select name="kind">
+            <option value="buy"{% if form.kind == 'buy' %} selected{% endif %}>买入</option>
+            <option value="sell"{% if form.kind == 'sell' %} selected{% endif %}>卖出</option>
+            <option value="dividend"{% if form.kind == 'dividend' %} selected{% endif %}>分红</option>
+          </select>
+        </label>
+        <label class="finance-field">证券代码
+          <input type="text" name="security_code" maxlength="6" inputmode="numeric" placeholder="例如 600519" value="{{ form.security_code }}" required>
+        </label>
+        <label class="finance-field">证券名称（可选）
+          <input type="text" name="display_name" maxlength="40" value="{{ form.display_name }}" placeholder="未填时使用库内简称">
+        </label>
+        <label class="finance-field">账户（可选）
+          <input type="text" name="account_label" maxlength="40" value="{{ form.account_label }}" placeholder="例如 默认、A股">
+        </label>
+        <label class="finance-field">交易日期
+          <input type="date" name="trade_date" value="{{ form.trade_date or today }}" required>
+        </label>
+        <label class="finance-field">份额（买入/卖出）
+          <input type="text" name="shares" inputmode="numeric" value="{{ form.shares }}" placeholder="分红时留空">
+        </label>
+        <label class="finance-field">价格（买入/卖出，元）
+          <input type="text" name="price" inputmode="decimal" value="{{ form.price }}" placeholder="分红时留空">
+        </label>
+        <label class="finance-field">分红金额（仅分红，元）
+          <input type="text" name="amount" inputmode="decimal" value="{{ form.amount }}" placeholder="买入/卖出时留空">
+        </label>
+        <label class="finance-field">费用（元）
+          <input type="text" name="fees" inputmode="decimal" value="{{ form.fees }}" placeholder="佣金等，默认 0">
+        </label>
+        <label class="finance-field">税费（元）
+          <input type="text" name="taxes" inputmode="decimal" value="{{ form.taxes }}" placeholder="印花税、红利税等，默认 0">
+        </label>
+        <label class="finance-field finance-field-wide">备注
+          <input type="text" name="note" maxlength="200" value="{{ form.note }}" placeholder="例如 渠道、成交单号或调整说明">
+        </label>
+      </div>
+      <div class="finance-form-actions">
+        <button type="submit">登记交易</button>
+      </div>
+      <p class="finance-footnote">成本按“证券 + 账户”加权平均，买入费用计入成本，卖出费用和税费从卖出收入中扣除；同一天按录入顺序处理。首期只支持 CNY，不支持拆股/送转/配股、换汇、分红再投资和自动行情。</p>
+    </form>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>交易流水</h2>
+      <span class="section-note">手工流水可删除；智能体和期初导入的流水已锁定，避免与持仓快照脱节</span>
+    </div>
+    {% if income.transactions %}
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>日期</th><th>类型</th><th>证券</th><th>账户</th><th>份额</th><th>价格</th><th>金额</th><th>费用</th><th>税费</th><th>净现金</th><th>已实现</th><th>备注</th><th></th></tr></thead>
+        <tbody>
+          {% for item in income.transactions %}
+          <tr>
+            <td>{{ item.trade_date }}</td>
+            <td><span class="tag">{{ item.kind_label }}</span>{% if item.source == 'agent' %}<span class="tag">{{ item.source_label }}</span>{% endif %}</td>
+            <td>{{ item.display_name or item.security_code }} <span class="muted">{{ item.security_code }}</span></td>
+            <td>{{ item.account_label or '默认' }}</td>
+            <td>{% if item.shares %}{{ item.shares }}{% else %}—{% endif %}</td>
+            <td>{% if item.price %}{{ item.price }}{% else %}—{% endif %}</td>
+            <td>{{ item.amount }}</td>
+            <td>{{ item.fees }}</td>
+            <td>{{ item.taxes }}</td>
+            <td>{{ item.net_cash }}</td>
+            <td>{% if item.realized_pnl %}{{ item.realized_pnl }}{% else %}—{% endif %}</td>
+            <td>{{ item.note }}</td>
+            <td>
+              {% if item.source == 'manual' %}
+              <form method="post" action="/finance/income/transactions/{{ item.id }}/delete" onsubmit="return confirm('删除后已实现盈亏会按剩余流水重算。继续？')">
+                <button class="small danger" type="submit">删除</button>
+              </form>
+              {% else %}<span class="muted">已锁定</span>{% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="muted">还没有交易流水。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>口径边界</h2>
+    <p class="muted">{{ income.basis }}</p>
+    <p class="muted">本页只做已实现收入，不会把买入费用、卖出税费或当前浮动盈亏混进持仓页的市值；持仓快照的份额/成本仍由你或交易流水维护，报价可由自动收盘更新。费用和税费按交易类型计入成本/收入，汇总中的费用与税费只用于核对，不会再次从投资收入扣除。不处理自动税务、分红再投资、送转、换汇和拆股。</p>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

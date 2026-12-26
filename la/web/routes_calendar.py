@@ -12,7 +12,7 @@ from fastapi import Depends, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from ..family import members as member_store
-from ..tasks.schedules import ScheduleError
+from ..tasks.schedules import ScheduleError, TARGET_ALL_MEMBERS
 from ..tasks.todos import SOURCE_USER, STATUS_COMPLETED, STATUS_PENDING
 from . import calendar_subscribe, calendar_view, task_view
 from .calendar_view import (
@@ -633,7 +633,8 @@ def register_calendar_routes(app, *, templates) -> None:
                 services, idem_token,
                 {"reminder": text, "target_member_id": target, **plan},
                 lambda: services.schedules.create(
-                    text, actor="user", target_member_id=target, **plan
+                    text, actor="user",
+                    target_member_id=(target if target is not None else TARGET_ALL_MEMBERS), **plan
                 ),
             )
         except ScheduleError as exc:
@@ -749,7 +750,7 @@ def register_calendar_routes(app, *, templates) -> None:
             content=body,
             media_type="text/calendar; charset=utf-8",
             headers={
-                "Content-Disposition": disposition + '; filename="mo-family-agent.ics"',
+                "Content-Disposition": disposition + '; filename="life-assistant.ics"',
                 "Cache-Control": "no-store",
             },
         )

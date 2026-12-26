@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import copy
+from functools import lru_cache
 from typing import Any, Iterable, Sequence
 
 from ..tools.registry import ToolSpec
@@ -102,6 +103,11 @@ def minimize_parameters(node: Any) -> Any:
     for key, value in node.items():
         if key in _DISPLAY_KEYS or any(frag in key for frag in _DISPLAY_KEY_FRAGMENTS):
             continue
+        # 可选字段的 `default: null` 是 Pydantic 的渲染细节:不写 required 已经表示
+        # 可不传,默认值本身没有新增语义。线上 99 个这样的字段,去掉后模型读到的
+        # 参数名 / 必填 / 说明 / 约束一个不少(D201)。
+        if key == "default" and value is None:
+            continue
         if key == "properties" and isinstance(value, dict):
             # ⚠️ 键是**参数名**(不能动),值是子 schema(**必须继续压**):
             #    早期写成"整个 properties 照抄",于是所有字段级 title/anyOf 一个都没压掉
@@ -141,11 +147,28 @@ def minimize_parameters(node: Any) -> Any:
     return out
 
 
-def to_openai_tool(spec: ToolSpec) -> dict[str, Any]:
-    schema = minimize_parameters(copy.deepcopy(spec.parameters_json_schema()))
+@lru_cache(maxsize=512)
+def _minimized_model_schema(model: Any) -> dict[str, Any]:
+    """Pydantic 模型的 wire 参数 schema 只生成一次(模型类是常量)。
+
+    每请求新建会话、每个会话都重新调 model_json_schema() 是纯重复劳动:
+    46 个工具的 schema 逐字节相同。缓存的是**只读模板**,调用方拿到深拷贝。
+    """
+    schema = minimize_parameters(copy.deepcopy(model.model_json_schema()))
     # parameters 顶层的 description 与工具自身的 description 说的是同一件事(各写一遍),
     # 只保留工具级那份 —— 少一份重复说明,语义不丢。
     schema.pop("description", None)
+    return schema
+
+
+def to_openai_tool(spec: ToolSpec) -> dict[str, Any]:
+    if spec.model is not None:
+        schema = copy.deepcopy(_minimized_model_schema(spec.model))
+    else:
+        schema = minimize_parameters(copy.deepcopy(spec.parameters_json_schema()))
+        # parameters 顶层的 description 与工具自身的 description 说的是同一件事:
+        # 只保留工具级那份。手写 schema 每次都是新对象,直接删即可。
+        schema.pop("description", None)
     return {
         "type": "function",
         "function": {

@@ -227,6 +227,24 @@ class QuizResult(BaseModel):
     elapsed_ms: int | None = Field(None, ge=0, description="这次花了多少毫秒,用于发现「磨了很久」")
 
 
+class QuizIntake(BaseModel):
+    """把聊天里收到的**一整张图**交给识别流水线录成错题(2026-12-01,D189)。
+
+    ⭐ 为什么需要它:图片入口改成"先分诊"之后,判断由视觉模型做 —— 它偶尔会把
+    一张真的错题判成"不是题目"。以前这条路是死路(只能去网页手工录),现在模型
+    听用户说一句"这是错题,录一下",就能用这个动作把原图送进同一条流水线。
+    """
+
+    material_id: int = Field(
+        ...,
+        ge=1,
+        description=(
+            "哪一张图(素材清单里的 #N,**单个数字**)。"
+            "⚠️ 这是「把整张图录成错题」;只是给某道题挂张照片,用 add 的 material_ids。"
+        ),
+    )
+
+
 class ProblemDeleteInput(BaseModel):
     """删掉一道**录错了**的错题(2026-11-09 用户:"录错的,智能体自己也删除不掉")。
 

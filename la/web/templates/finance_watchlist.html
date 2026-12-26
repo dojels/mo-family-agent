@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block title %}自选跟踪 · 经济数据{% endblock %}
+{% block body %}
+<div class="page wide finance-page">
+
+  {% include "_finance_head.html" %}
+
+  {% if notice %}<section class="card finance-notice"><p>{{ notice }}</p></section>{% endif %}
+  {% if error %}<section class="card accent"><p class="warn">{{ error }}</p></section>{% endif %}
+
+  {% if service_error %}
+  <section class="card accent">
+    <h2>经济服务暂时不可用</h2>
+    <p class="warn">{{ service_error }}</p>
+    <p class="muted">请检查独立经济服务、LA_ECON_SERVICE_URL/TOKEN，以及服务端状态。</p>
+  </section>
+  {% else %}
+  <section class="card">
+    <div class="section-head">
+      <h2>添加自选</h2>
+      <span class="section-note">与持仓分开；代码 6 位，已入库的 3 只自动使用规范名称</span>
+    </div>
+    <form method="post" action="/finance/watchlist" class="finance-form" autocomplete="off">
+      <div class="finance-form-grid">
+        <label class="finance-field">证券代码
+          <input type="text" name="security_code" value="{{ form.security_code }}" required pattern="[0-9]{6}" maxlength="6" inputmode="numeric">
+          <span class="finance-field-note">6 位数字</span>
+        </label>
+        <label class="finance-field">名称（未入库标的填）
+          <input type="text" name="display_name" value="{{ form.display_name }}" maxlength="40" placeholder="可选">
+        </label>
+        <label class="finance-field finance-field-wide">关注原因
+          <input type="text" name="note" value="{{ form.note }}" maxlength="200" placeholder="例如 等待现金流改善 / 跟踪季报">
+        </label>
+      </div>
+      <div class="finance-form-actions">
+        <button type="submit">加入自选</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>关注列表</h2>
+      <span class="section-note">{{ watchlist.count }} 只 · 与持仓分开</span>
+    </div>
+    {% if watchlist["items"] %}
+    <div class="finance-positions">
+      {% for w in watchlist["items"] %}
+      <article class="finance-position">
+        <header class="finance-position-head">
+          <div class="finance-position-name">
+            <strong><a href="/finance/stock/{{ w.security_code }}">{{ w.name }}</a></strong> <span class="muted">{{ w.security_code }}</span>
+            {% if w.is_covered %}
+              <span class="tag">已接入财报库</span>
+              {% if w.latest_report_period %}<span class="tag">最新 {{ w.latest_report_period }}</span>{% endif %}
+            {% else %}
+              <span class="tag">未接入财报库</span>
+            {% endif %}
+          </div>
+          <div class="finance-row-actions">
+            <form method="post" action="/finance/watchlist/{{ w.id }}/delete">
+              <button class="small danger" type="submit">移除</button>
+            </form>
+          </div>
+        </header>
+        {% if w.note %}<p class="finance-note">{{ w.note }}</p>{% endif %}
+        <p class="finance-footnote">加入于 {{ w.created_at }}</p>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">还没有关注。先添加一条；个股详情、附件和分析会在后续阶段接入。</p>
+    {% endif %}
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

@@ -48,6 +48,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from .. import config
+from ..base import clock
 from ..family import identity
 from .util import (
     MAX_UPLOAD_BYTES as MAX_WEB_UPLOAD_BYTES,
@@ -80,6 +81,8 @@ from .routes_questions import register_question_routes
 from .routes_receipts import register_receipt_routes
 from .routes_study import register_study_routes
 from .routes_trace import register_trace_routes
+from .routes_finance import register_finance_routes
+from .routes_finance_income import register_finance_income_routes
 from ..base.html_page import HTML_PREVIEW_CSP
 from ..agent.prompts import IDENTITY
 from ..agent.session import MemorySession
@@ -280,6 +283,8 @@ def create_app(*, with_ticker: bool = False) -> FastAPI:
     # 展示层小工具。**纯格式化,没有任何业务判断** —— 数字仍然全部来自 SQL。
     templates.env.globals["yuan"] = _yuan
     templates.env.globals["cn_date"] = _cn_date
+    # ⭐ D196:消息时间与历史前缀**同一个格式函数**(base/clock.py),页面不自己拼。
+    templates.env.filters["display_time"] = clock.display_time
 
     def _status_label(status: Any) -> str:
         from ..domain.services.ledger_service import STATUS_LABELS
@@ -500,6 +505,10 @@ def create_app(*, with_ticker: bool = False) -> FastAPI:
 
     # ---------------------------------------------------------------- 人格
     register_persona_routes(app, templates=templates)
+
+    # ---------------------------------------------------------------- 经济数据
+    register_finance_routes(app, templates=templates)
+    register_finance_income_routes(app, templates=templates)
 
     # ---------------------------------------------------------------- 唤醒
     register_wake_routes(app, templates=templates)

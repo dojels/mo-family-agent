@@ -152,7 +152,7 @@ class PathPolicyTestCase(unittest.TestCase):
 
     def test_outside_the_workspace_is_refused(self) -> None:
         with self.assertRaises(PathNotAllowed):
-            DEFAULT_POLICY.check("C:/Users/example/.ssh/id_rsa")
+            DEFAULT_POLICY.check("C:/Users/dojel/.ssh/id_rsa")
 
 
 class CodeDirsReadOnlyTestCase(unittest.TestCase):

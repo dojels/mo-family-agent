@@ -338,7 +338,9 @@ class TraceSessionCase(AsyncCase):
         self.assertIn(SEGMENT_TOOLS, record["segments"])
         # 系统提示由哪几段拼成 —— 明细也要落下来(页面拿它标截尾)
         keys = [part["key"] for part in record.get("parts") or []]
-        self.assertEqual(keys, ["identity", "persona", "catalog", "runtime"])
+        self.assertEqual(
+            keys, ["identity", "persona", "catalog", "time_contract", "runtime"]
+        )
 
     async def test_second_turn_appends_and_the_page_defaults_to_the_newest(self) -> None:
         await self.session.respond("第一句")

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-
+from ..memory.archive import UnknownEventTypeError
 
 
 @dataclass
@@ -27,6 +27,8 @@ class DrainReport:
     relayed: int = 0
     skipped: int = 0
     failed: int = 0
+    #: 类型不在归档白名单里、已被标记为终态失败的条数(不再每次重试)。
+    dead_lettered: int = 0
     errors: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -35,6 +37,7 @@ class DrainReport:
             "relayed": self.relayed,
             "skipped": self.skipped,
             "failed": self.failed,
+            "dead_lettered": self.dead_lettered,
             "errors": list(self.errors),
         }
 
@@ -84,7 +87,20 @@ class OutboxRelay:
 
             try:
                 self._append(str(row["event_type"]), payload)
-            except Exception as exc:  # 失败留在发件箱里等下次,不丢
+            except UnknownEventTypeError as exc:
+                # 归档白名单是代码常量:这类失败重试多少次都不会成功。
+                # 留一条终态记录(processed_at + last_error)供排查,但不再占用每一轮对话。
+                report.failed += 1
+                report.dead_lettered += 1
+                report.errors.append(type(exc).__name__ + ": " + str(exc)[:120])
+                self.conn.execute(
+                    "UPDATE ops_outbox SET processed_at = ?, attempts = attempts + 1,"
+                    " last_error = ? WHERE id = ?",
+                    (_utc_now(), ("未归档(未知事件类型): " + str(exc))[:300], row["id"]),
+                )
+                self.conn.commit()
+                continue
+            except Exception as exc:  # 临时失败留在发件箱里等下次,不丢
                 report.failed += 1
                 report.errors.append(type(exc).__name__ + ": " + str(exc)[:120])
                 self.conn.execute(

@@ -29,9 +29,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
-#: ⚠️ v2 = 每题可以带一段**录入时就绑好的**音频(听力/听写题)。模板一变就要改版本号,
-#:    否则三个月后重现旧卷子会得到一张"多出播放器"的页面却查不出原因。
-TEMPLATE_VERSION = "sheet-v2"
+#: ⚠️ v2 = 每题可以带一段**录入时就绑好的**音频(听力/听写题);
+#:    v3 = 每道题带 data-problem(题库 id),回执里多一行「明细:题号=会了/忘了」。
+#:    模板一变就要改版本号,否则三个月后重现旧卷子会得到一张"多出一行明细"的页面
+#:    却查不出原因。老卷子(v2)没有明细,回执仍可按 data-unit 反查。
+TEMPLATE_VERSION = "sheet-v3"
 TEMPLATE_NAME = "sheet.html.j2"
 
 #: 答案来源 → 给人看的说法。⚠️ 每一句都必须是**保守**的:宁可说"未核对",不能暗示已确认。
@@ -113,6 +115,9 @@ class SheetProblem:
     #: 有 uri = 播放器下面那行说明;没有 uri 但有它 = "这题本来该有声音,为什么没有"
     audio_note: str = ""
     conflict_note: str = ""
+    #: ⭐ 这道题在题库里的 id。卷面回执靠它把"第 N 题会了"落回**确切的题**,
+    #: 不再让模型按题干猜(2026-12-06 三次回执没记上的根因之一就是回执里没有题号)。
+    problem_id: int = 0
     unit_ids: list[int] = field(default_factory=list)
 
     @property

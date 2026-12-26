@@ -50,6 +50,7 @@ from .schemas.study import (
     ProblemAddInput,
     ProblemDeleteInput,
     ProblemQuery,
+    QuizIntake,
     QuizMe,
     QuizResult,
     StudyPushSettings,
@@ -325,7 +326,7 @@ def tool_from_model(
     output_budget_tokens: int = 800,
     timeout_ms: int = 5000,
     required: tuple[str, ...] = (),
-    blocking: bool = False,
+    blocking: bool = False, offload: bool = False,
 ) -> ToolSpec:
     """model 与 params 二选一:领域工具给 model(单真源),系统工具给手写 params。"""
     return ToolSpec(
@@ -338,7 +339,7 @@ def tool_from_model(
         output_budget_tokens=output_budget_tokens,
         required=required,
         category=category,
-        blocking=blocking,
+        blocking=blocking, offload=offload,
         model=model,
         params=params or {},
     )
@@ -531,6 +532,7 @@ def build_study_tools(
     actor: str = "agent",
     session_id: str | None = None,
     tts_engine: Any = None,
+    intake: Any = None,
 ) -> list[ToolSpec]:
     """错题工具。
 
@@ -831,6 +833,51 @@ def build_study_tools(
             "next_due_local": result.due_date_local,
         }
 
+    async def quiz_intake_problem(params: dict[str, Any]) -> dict[str, Any]:
+        """把一张聊天里收到的图**整张**交给识别流水线录成错题。
+
+        ⭐ 2026-12-01(D189):图片入口改成按意图分流之后,视觉分诊偶尔会把真错题
+        判成"不是题目"。用户说一句"这是错题,录一下"就能走这里 —— 同一张原图、
+        同一条流水线(识别 → 判定 → 直录 → 留痕),不是绕开识别手工填字段。
+
+        ⚠️ 视觉调用是**同步阻塞**的(十几秒),必须丢进线程,否则整个桥接/网页会冻住
+        (与 bridge 里 ingest_material 那条纪律同一个原因)。
+        """
+        import asyncio
+
+        payload = QuizIntake.model_validate(params or {})
+        if intake is None:
+            raise ValueError("这个会话没有接识别流水线(素材层没装配),录不了图。")
+        outcome = await asyncio.to_thread(
+            intake.ingest_material, payload.material_id,
+            auto_accept=True, actor=actor, session_id=session_id,
+        )
+        # ⚠️ 只回**摘要**:recorded 里每条都是完整题目字段,原样交给模型会白烧
+        #    一大段 token(而且他真正要看的是"录了几道")。
+        recorded = [
+            {
+                "problem_id": item.get("problem_id"),
+                "subject": item.get("subject"),
+                "stem": str(item.get("stem") or "")[:30],
+            }
+            for item in (outcome.get("recorded") or [])
+            if isinstance(item, dict)
+        ]
+        return {
+            "ok": bool(recorded),
+            "material_id": payload.material_id,
+            "handled": outcome.get("handled"),
+            "recorded": recorded,
+            "message": outcome.get("message") or "",
+            "reason": outcome.get("reason") or "",
+            "tip": (
+                "已经录进错题本 —— 回报一句「录了 N 道」即可,不要复述逐条明细"
+                "(明细在系统回执里)。"
+                if outcome.get("recorded") else
+                "这次没有录成(不是题目 / 没认出来)。如实说原因,不要编。"
+            ),
+        }
+
     async def quiz_delete_problem(params: dict[str, Any]) -> dict[str, Any]:
         """删掉一道**录错了**的错题(有复习记录的会自动改成归档)。"""
         payload = ProblemDeleteInput.model_validate(params or {})
@@ -853,14 +900,15 @@ def build_study_tools(
     QuizFind = merge_input_models(
         "QuizFind", ("list", "me", "weak"), (ProblemQuery, QuizMe)
     )
-    #: 会写六种:add / result / push / know / sheet / delete。
+    #: 会写七种:add / result / push / know / sheet / delete / intake。
     QuizWrite = merge_input_models(
-        "QuizWrite", ("add", "result", "push", "know", "sheet", "delete"),
+        "QuizWrite", ("add", "result", "push", "know", "sheet", "delete", "intake"),
         # ⚠️ add 用 ProblemAddInput(照片认 material_ids),不是 ProblemCreate ——
         #    2026-11-01 #16–#21:模型把素材编号当资产编号,六道题挂上了同一张旧图。
         # ⚠️ delete 放最后:它的 problem_id 说明要同时讲清"result 时与 unit_id 二选一"。
+        # ⭐ intake(2026-12-01,D189):整张图走识别流水线 —— 分诊判错时的回程。
         (ProblemAddInput, QuizResult, StudyPushSettings, KnowledgePointCreate,
-         ProblemDeleteInput),
+         ProblemDeleteInput, QuizIntake),
     )
 
     async def quiz_find(params: dict[str, Any]) -> dict[str, Any]:
@@ -908,6 +956,10 @@ def build_study_tools(
             # ⚠️ 删除**必须显式给 action=delete**:不能落到"没给 action 就挨个试"那条路上 ——
             #    它删的是库里的行,猜错一次就没了。所以不进下面的 dispatch 表。
             return await quiz_delete_problem(params)
+        if raw == "intake":
+            # ⭐ 2026-12-01(D189):整张图走识别流水线 —— "这是错题,录一下"的回程。
+            #    也不进 dispatch 表:它只认一个 material_id,试错会把同一张图反复识别。
+            return await quiz_intake_problem(params)
         table = (
             ("add", ProblemAddInput,
              lambda p: quiz_add_wrong_answer(p.model_dump(exclude_unset=True))),
@@ -964,10 +1016,14 @@ def build_study_tools(
                 "**不要自己写页面重排题目**,也不要为了出卷再调 tts_audio 或 html_page。"
                 "⭐ push:用户说「以后每天晚上七点半提醒孩子复习错题」时用它,**不要**为此去设日程提醒;"
                 "推送由确定性调度器发,与模型在不在线无关。"
+                "📷 intake:把聊天里收到的**一整张图**(素材 #N,单个数字)交给识别流水线录成错题 ——"
+                "他说「这张是错题,录一下」时用;同一张图只调一次(intake 会把图里认出的题一次全录)。"
             ),
             model=QuizWrite,
             handler=quiz_write,
             required=("action",),
+            # 视觉识别要十几秒:intake 这一路必须给足,否则工具层先超时、模型只会看到"执行超时"。
+            timeout_ms=120_000,
         ),
         tool_from_model(
             name="tts_audio",
@@ -1393,7 +1449,7 @@ def build_ledger_tools(
             timeout_ms=60000,
             required=("path",),
             # 解析整份账单是同步的(csv/xlsx → 逐行三级去重),抢不动;超预算要记账(D105)
-            blocking=True,
+            blocking=True, offload=True,
         ),
         tool_from_model(
             name="expense_confirm",

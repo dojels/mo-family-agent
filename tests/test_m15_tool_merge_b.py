@@ -243,8 +243,19 @@ class BatchBMergeCase(unittest.TestCase):
         #    基线随拍板上调到 39,000,与 test_m15_tool_merge 同一口径。
         # ⚠️ 2026-11-21(D188):health_log 的 workout 说明补上"两个维度",实测 39,175;
         #    基线随之上调到 39,250(同一条纪律:BUDGET_TOOLS 同步 9,780 → 9,850)。
-        self.assertLess(len(blob), 39250, "catalog 超出基线(39,250):" + str(len(blob)))
-        self.assertLessEqual(len(self.session.registry.specs()), 45, "工具数超出基线(45)")
+        # ⚠️ 2026-12-01(D189):quiz_write 增 action=intake,实测 39,347;
+        #    基线随之上调到 39,450(BUDGET_TOOLS 同步 9,850 → 9,900)。
+        # ⚠️ 2026-12-01(D191):39,450 → **39,500**。file 的说明改口(扫描件/图片自动
+        #    过 OCR)。实测 39,401;BUDGET_TOOLS 同步 9,900 → 9,950。
+        # ⚠️ 2026-12-03(D193):file 说明补上"长文档要分段读",实测 39,560;
+        #    基线 39,650(占用的是 D191 留下的余量,预算数不再动)。
+        # ⚠️ 2026-12-12(D196):新增 duration / interval,实测 40,571;
+        #    基线 39,650 → 40,650(BUDGET_TOOLS 同步 9,950 → 10,147)。
+        # ⚠️ 2026-12-17:新增 finance_agent,实测 41,108;基线 41,150,工具数 46。
+        # ⚠️ 2026-12-19(D201):wire 去掉 default:null 后实测 39,425;
+        #    基线随实收缩到 39,480(BUDGET_TOOLS 10,281 → 9,861)。
+        self.assertLess(len(blob), 39480, "catalog 超出基线(39,480):" + str(len(blob)))
+        self.assertLessEqual(len(self.session.registry.specs()), 46, "工具数超出基线(46)")
 
 
 if __name__ == "__main__":

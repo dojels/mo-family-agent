@@ -195,6 +195,8 @@ class WakeRunner(threading.Thread):
                 wake=True,
                 on_wake_write=_on_wake_write,
             )
+            # build_services 的连接声明了 check_same_thread=False;唤醒会话同样串行。
+            session.registry.enable_thread_offload()
 
             async def _go():
                 return await asyncio.wait_for(

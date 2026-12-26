@@ -20,26 +20,8 @@ from .. import config
 from . import anchors as anchors_mod
 from .archive import Event, EventLog
 from .decay import DEFAULT_CATEGORY, days_since, heat
+from .guard import normalize as _fact_fingerprint
 from .search import ensure_search_index
-
-
-
-
-def _fact_fingerprint(text: str) -> str:
-    """事实的去重指纹:忽略空白与标点,也忽略"用户"这个前缀。
-
-    这样 "我最喜欢的咖啡是冰美式" 与 "用户最喜欢 的咖啡是冰美式"
-    会被认为是同一件事,不会各写一条。
-
-    ⚠️ 2026-10-13 修一个**汉字级**的漏洞:原字符类里没有全角逗号(它们才是
-    全角逗号(它们才是中文里最常用的)。后果是这两条的指纹**不相等**:
-        "用户喜欢 打游戏，以前喜欢画画，喜欢看网络小说，然"     (规则抽的截断版)
-        "用户喜欢打游戏、看网络小说，以前喜欢画画，也喜欢滑板"   (模型写的完整版)
-    于是同一条事实写了两行,两行都每轮进上下文。口径统一到 guard.normalize。
-    """
-    from .guard import normalize
-
-    return normalize(text)
 
 
 @dataclass
@@ -160,14 +142,44 @@ class MemoryStore:
         self.conn.commit()
         return event
 
+    def last_user_at(self, session_id: str) -> str | None:
+        """最近一条 user/message 的事件时间(ISO)。没有就返回 None。
+
+        ⭐ D196:运行时上下文用它算"距上一条用户消息",不再依赖进程内变量
+        MemorySession.last_active —— 网页每次请求都新建 session,那个变量永远是空。
+        走 (session_id, seq) 主键,不需要额外索引。
+        """
+        row = self.conn.execute(
+            "SELECT time FROM events WHERE session_id = ? AND type = 'user/message'"
+            " ORDER BY seq DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        return str(row["time"]) if row is not None else None
+
     def events(
-        self, session_id: str, start_seq: int = 1, end_seq: int | None = None
+        self,
+        session_id: str,
+        start_seq: int = 1,
+        end_seq: int | None = None,
+        *,
+        types: Iterable[str] | None = None,
     ) -> list[Event]:
+        """按序号读事件;给了 `types` 就只取这些类型,不反序列化无关的 JSON。
+
+        每轮对话要读两次全量事件(历史与进行中区间)时,这能把 JSON 解码量从
+        "整本会话"降到"真正相关的几十条"——事件类型过滤在 SQL 层做。
+        """
         sql = "SELECT seq, type, time, surface, data FROM events WHERE session_id = ? AND seq >= ?"
         params: list[Any] = [session_id, start_seq]
         if end_seq is not None:
             sql += " AND seq <= ?"
             params.append(end_seq)
+        if types is not None:
+            names = [str(name) for name in types]
+            if not names:
+                return []
+            sql += " AND type IN (" + ",".join("?" for _ in names) + ")"
+            params.extend(names)
         sql += " ORDER BY seq"
         rows = self.conn.execute(sql, params).fetchall()
         return [

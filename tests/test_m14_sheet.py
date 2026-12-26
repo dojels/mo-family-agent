@@ -372,6 +372,18 @@ class SheetRenderTest(unittest.TestCase):
             audio_note="发声:sapi / Microsoft Huihui Desktop",
         )
 
+    def test_receipt_carries_problem_ids_and_detail(self) -> None:
+        """⭐ 回执必须带**题号明细**:模型 2026-11-27/12-01/12-03 三次"记好了"却没落库,
+        根因之一就是回执里只有计数,模型得自己猜是哪几道。"""
+        model = self._model()
+        model.items[0].problem_id = 28
+        model.items[1].problem_id = 29
+        html = render_html(model)
+        self.assertIn('data-problem="28"', html)
+        self.assertIn('data-problem="29"', html)
+        self.assertIn("明细:", html)
+        self.assertIn("card.dataset.problem", html)
+
     def test_render_is_self_contained(self) -> None:
         html = render_html(self._model())
         self.assertIn("data:image/png;base64,", html)
@@ -379,7 +391,7 @@ class SheetRenderTest(unittest.TestCase):
         # ⭐ 自包含的判据:页面里不许出现任何外链
         for bad in ("http://", "https://", "//cdn", "<link ", "src=\"/"):
             self.assertNotIn(bad, html, bad)
-        self.assertIn("模板 sheet-v2", html)
+        self.assertIn("模板 sheet-v3", html)
 
     def test_redrawn_figure_wins_and_crop_stays_as_evidence(self) -> None:
         """矢量图当主图、裁剪图留作对照 —— 而且两者都在页面里(自包含)。"""
@@ -575,7 +587,7 @@ class ServiceSheetTest(unittest.TestCase):
         artifact = self.artifacts.get(result["artifact"]["id"])
         self.assertEqual(artifact.kind, KIND_HTML)
         self.assertEqual(artifact.media_type, "text/html; charset=utf-8")
-        self.assertEqual(artifact.meta.get("template_version"), "sheet-v2")
+        self.assertEqual(artifact.meta.get("template_version"), "sheet-v3")
         # 金样本之外的硬约束:这份 HTML 必须是从盘上读回来也一致的单文件
         on_disk = self.artifacts.read_bytes(artifact).decode("utf-8")
         self.assertEqual(on_disk, html)

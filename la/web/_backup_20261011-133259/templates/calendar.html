@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}日历 · 生活助手{% endblock %}
+{% block body %}
+<h1>日历</h1>
+
+<form class="bar" method="get" action="/calendar">
+  <label>往后 <input type="number" name="days" value="{{ days }}" min="1" max="120"> 天</label>
+  <button type="submit">刷新</button>
+</form>
+
+{% if truncated %}<p class="warn">结果被截断,窗口过大。</p>{% endif %}
+
+<section class="card">
+  <h2>接下来 {{ days }} 天</h2>
+  {% if occurrences %}
+  <ul class="agenda">
+    {% for o in occurrences %}
+    <li>
+      <span class="mark">{{ "✎" if o.is_override else ("↻" if o.is_recurring else " ") }}</span>
+      <span class="when">{{ o.start.strftime("%m-%d %H:%M") }}{% if o.end %}-{{ o.end.strftime("%H:%M") }}{% endif %}</span>
+      <span class="what">{{ o.title }}</span>
+      {% if o.location %}<span class="muted">@{{ o.location }}</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  <p class="muted">✎ = 这一次被单独改过,↻ = 重复事件展开出来的实例</p>
+  {% else %}
+  <p class="muted">这段时间没有日程。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>事件源({{ events|length }})</h2>
+  {% if events %}
+  <table>
+    <thead><tr><th>标题</th><th>开始</th><th>重复</th><th>状态</th></tr></thead>
+    <tbody>
+    {% for e in events %}
+      <tr><td>{{ e.title }}</td><td>{{ e.dtstart[:16] }}</td>
+          <td class="muted">{{ e.rrule or "—" }}</td><td>{{ e.status }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">还没有日程。用 <code>--once "下周三下午三点和医生"</code> 或者在聊天页建一个。</p>
+  {% endif %}
+  <p class="muted">手机订阅:<code>python -m la --ics 日历.ics</code>,再把这个文件加进手机日历。</p>
+</section>
+{% endblock %}

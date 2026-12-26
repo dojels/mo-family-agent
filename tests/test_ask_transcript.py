@@ -84,10 +84,10 @@ class AskTranscriptCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], STATUS_ANSWERED)
         self.assertEqual(result["question"], "要记住这条吗?")
         history = session.conversation_history()
-        self.assertEqual(history[-2]["role"], "assistant")
-        self.assertEqual(history[-2]["content"], "要记住这条吗?")
-        self.assertEqual(history[-1]["role"], "user")
-        self.assertEqual(history[-1]["content"], "记住", "回传的应是用户看到的 label,不是内部 value")
+        self.assertEqual(history[-2].role, "assistant")
+        self.assertEqual(history[-2].content, "要记住这条吗?")
+        self.assertEqual(history[-1].role, "user")
+        self.assertEqual(history[-1].content, "记住", "回传的应是用户看到的 label,不是内部 value")
         self.assertEqual(len(self.asked_events()), 1, "一次提问只该有一条 feedback/asked")
 
     async def test_unanswered_ask_does_not_invent_a_user_message(self) -> None:
@@ -97,7 +97,7 @@ class AskTranscriptCase(unittest.IsolatedAsyncioTestCase):
         await session._handle_ask({"prompt": "要记住这条吗?"})
 
         history = session.conversation_history()
-        self.assertFalse(any("要记住这条吗" in item["content"] for item in history))
+        self.assertFalse(any("要记住这条吗" in item.content for item in history))
         self.assertEqual(len(self.asked_events()), 1)
         self.assertEqual(self.asked_events()[0].data["status"], STATUS_EXPIRED)
 
@@ -117,8 +117,8 @@ class AskTranscriptCase(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(answer.answered)
         history = session.conversation_history()
-        self.assertEqual(history[-2]["content"], question.prompt)
-        self.assertEqual(history[-1]["content"], "新建「宠物」")
+        self.assertEqual(history[-2].content, question.prompt)
+        self.assertEqual(history[-1].content, "新建「宠物」")
         self.assertEqual(len(self.asked_events()), 1)
 
     async def test_ask_without_channel_writes_nothing(self) -> None:
@@ -138,7 +138,7 @@ class AskTranscriptCase(unittest.IsolatedAsyncioTestCase):
         events = session._uncompacted_events()
         self.assertEqual(
             sum(session._conversation_tokens(event) for event in events),
-            config.estimate_messages_tokens(session.conversation_history()),
+            session._history_tokens(),
         )
 
 

@@ -7,18 +7,22 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, Form, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from .. import config
 from ..agent.feedback import build_asker
+from ..agent.history import read_conversation_history
 from ..agent.persona import PersonaStore
 from ..agent.prompts import SURFACE_WEB
 from ..agent.session import MemorySession
 from ..agent.step_ledger import ExecutionLedger
+from ..domain.finance_service import FinanceServiceClient
+from ..family import identity
 from ..memory.turn_lock import turn_lock
 from ..web.idempotency import run_once_async
 from ..web.markdown import StreamingMarkdown, render_markdown
@@ -32,6 +36,7 @@ from .chat_support import (
     _TraceStep,
 )
 from .deps import Services, build_services, get_services
+from .econ_updates import pump_web_results
 from .util import flash
 from .visibility import question_visible, receipt_visible, web_session
 
@@ -56,15 +61,10 @@ def register_chat_routes(app, *, templates) -> None:
         history: list[dict[str, str]] = []
         history_more = 0
         try:
-            from ..agent.session import MemorySession
-
-            session = MemorySession(
-                _client(services.settings), services.settings,
-                store=services.store, session_id=web_session(services),
-                assistant_conn=services.assistant, auto_briefing=False,
+            # 只读页面:直接从 store 读历史,不再为了渲染时间线装配一整套会话与工具。
+            full_history = read_conversation_history(
+                services.store, web_session(services), include_wake=False
             )
-            # 唤醒那一轮(带 via=wake)不进普通聊天时间线;模型自己读历史时仍看得见。
-            full_history = session.conversation_history(include_wake=False)
             if len(full_history) > HISTORY_LIMIT:
                 history_more = len(full_history) - HISTORY_LIMIT
                 full_history = full_history[-HISTORY_LIMIT:]
@@ -81,11 +81,16 @@ def register_chat_routes(app, *, templates) -> None:
             assistant_name = PersonaStore(services.assistant).state().name
         except Exception:  # noqa: BLE001 - 名字只是装饰,读不到不该让聊天页挂掉
             assistant_name = "助手"
+        history_last_seq = max(
+            (int(getattr(item, "seq", 0) or 0) for item in history),
+            default=0,
+        )
         return templates.TemplateResponse(
             request,
             "chat.html",
             {"page": "chat", "provider": services.settings.provider,
              "assistant_name": assistant_name,
+             "history_last_seq": history_last_seq,
              # 没有密钥也不该是一片空白:页面顶部给一条可点的提示(见 chat.html)。
              "model_ready": bool(services.settings.api_key)
              or services.settings.provider == "fake",
@@ -106,6 +111,66 @@ def register_chat_routes(app, *, templates) -> None:
                   if receipt_visible(services, item)]
                  if services.receipts is not None else []
              )},
+        )
+
+    @app.get("/chat/econ-updates")
+    async def chat_econ_updates(
+        after: int = 0,
+        services: Services = Depends(get_services),
+    ) -> JSONResponse:
+        """Web 轮询入口：取回经济服务异步结果并返回本会话新增的助手消息。
+
+        只处理当前成员的 web 队列；结果直接写入会话历史，不经过主模型。若用户
+        正在跑另一轮（跨进程轮次锁占着），本轮先不写，下次轮询重试。
+        """
+        session_id = web_session(services)
+        member_id = getattr(services.member, "id", None)
+        if member_id is None:
+            member_id = identity.member_id_from_session(session_id)
+        cursor = max(0, int(after or 0))
+        if (
+            member_id is not None
+            and services.settings.econ_service_url
+            and services.settings.econ_service_token
+        ):
+            try:
+                client = FinanceServiceClient.from_settings(services.settings)
+                await pump_web_results(
+                    assistant_conn=services.assistant,
+                    memory_store=services.store,
+                    client=client,
+                    member_id=int(member_id),
+                    session_id=session_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - 轮询失败不能把页面静默打成 500
+                print(
+                    "[chat/econ-updates] " + type(exc).__name__ + ": " + str(exc)[:200],
+                    file=sys.stderr,
+                    flush=True,
+                )
+        updates: list[dict[str, Any]] = []
+        try:
+            # 先拍快照再读，避免读到一半新写入的 econ 消息被 last_seq 越过。
+            last_seq = int(services.store.last_seq(session_id) or 0)
+            events = services.store.events(
+                session_id, cursor + 1, last_seq, types=("assistant/message",)
+            )
+            for event in events:
+                data = event.data or {}
+                if str(data.get("via") or "") != "econ":
+                    continue
+                text = str(data.get("text") or "")
+                updates.append({
+                    "seq": int(event.seq),
+                    "html": render_markdown(text).html,
+                    "at": str(event.time or ""),
+                })
+        except Exception:  # noqa: BLE001 - 读历史失败不打断后续轮询
+            updates = []
+            last_seq = cursor
+        return JSONResponse(
+            {"updates": updates, "last_seq": max(last_seq, cursor)},
+            headers={"Cache-Control": "no-store"},
         )
 
     @app.post("/context/compact")
@@ -266,6 +331,8 @@ def register_chat_routes(app, *, templates) -> None:
                     approver=lambda spec, params: (denied.append(spec.name), False)[1],
                     on_step=_TraceStep(ledger, queue),
                 )
+                # Web 连接是 check_same_thread=False;会话内工具调用严格串行。
+                session.registry.enable_thread_offload()
                 session.start()
                 renderer = StreamingMarkdown()
 
@@ -356,6 +423,9 @@ def register_chat_routes(app, *, templates) -> None:
                         "steps": payload["steps"],
                         "steps_meta": payload["steps_meta"],
                         "label": payload["label"],
+                        # ⭐ D196:这一轮回复的**服务端**时刻;前端用它盖时间戳,
+                        #    不拿浏览器本地时钟冒充(两台机器的表可能差几分钟)。
+                        "at": session.settings.now().isoformat(timespec="seconds"),
                         "receipts": [
                             item.as_dict()
                             for item in _receipts_since(services, receipt_marks, chat_session)

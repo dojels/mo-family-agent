@@ -514,6 +514,14 @@ class CalendarTabsPageCase(unittest.TestCase):
         html = self.client.get("/calendar?tab=reminders").text
         self.assertIn("接孩子", html)
         self.assertIn("每天 17:30", html)
+        from la.storage import db
+
+        conn = db.connect_memory()
+        row = conn.execute(
+            "SELECT target_member_id FROM schedules WHERE prompt = ?", ("接孩子",)
+        ).fetchone()
+        conn.close()
+        self.assertIsNone(row["target_member_id"], "网页没选收件人 = 全部，不能被默认成当前成员")
 
     def test_reminder_target_can_be_selected(self) -> None:
         page = self.client.get("/calendar?tab=reminders")

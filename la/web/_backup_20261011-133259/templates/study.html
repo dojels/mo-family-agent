@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}错题 · 生活助手{% endblock %}
+{% block body %}
+<h1>错题</h1>
+
+<section class="card">
+  <h2>今日复习({{ queue|length }})</h2>
+  {% if queue %}
+  {% for card in queue %}
+  <div class="review">
+    <div class="stem">【{{ card.subject }}】{{ card.stem_text or "(无题干)" }}</div>
+    {% if card.asset_ids %}<div class="muted">配图 {{ card.asset_ids|length }} 张</div>{% endif %}
+    <div class="muted">{{ card.guidance }}</div>
+    <form class="bar" method="post" action="/study/review/{{ card.unit_id }}"><input type="hidden" name="_idem" value="{{ idem() }}">
+      {% for b in card.buttons %}
+      <button name="rating" value="{{ b.rating }}">{{ b.label }}</button>
+      {% endfor %}
+    </form>
+  </div>
+  {% endfor %}
+  {% else %}
+  <p class="muted">今天没有要复习的题 —— 明天再来。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>录一道错题</h2>
+  <form method="post" action="/study/problem" class="stack"><input type="hidden" name="_idem" value="{{ idem() }}">
+    <label>学科 <input type="text" name="subject" value="数学" required></label>
+    <label>题干 <textarea name="stem" rows="2" placeholder="3/4 + 1/6 = ?"></textarea></label>
+    <label>答案 <input type="text" name="answer" placeholder="11/12"></label>
+    <label>知识点 <input type="text" name="kp" placeholder="异分母分数加减, 通分"></label>
+    <button type="submit">录入</button>
+  </form>
+  <p class="muted">逗号分隔的知识点会**各生成一个独立调度的复习单元** ——
+    这样才知道孩子到底卡在哪一步。照片可以用 CLI 录:<code>--add-problem 数学 --image 题.png</code></p>
+</section>
+
+<section class="card">
+  <h2>薄弱知识点</h2>
+  {% if stats.weak_points %}
+  <table>
+    <thead><tr><th>知识点</th><th class="num">错题</th><th class="num">单元</th><th class="num">答错</th></tr></thead>
+    <tbody>
+    {% for w in stats.weak_points %}
+      <tr><td>{{ w.knowledge_point }}</td><td class="num">{{ w.problem_count }}</td>
+          <td class="num">{{ w.unit_count }}</td><td class="num">{{ w.lapses }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted">按累计答错次数排序 —— 依据是数据,不是感觉。</p>
+  {% else %}
+  <p class="muted">还没有知识点统计。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>错题本({{ problems|length }})</h2>
+  {% if problems %}
+  <table>
+    <thead><tr><th>#</th><th>学科</th><th>题干</th><th>知识点</th><th class="num">单元</th></tr></thead>
+    <tbody>
+    {% for p in problems %}
+      <tr><td>{{ p.id }}</td><td>{{ p.subject }}</td>
+          <td>{{ (p.stem_text or "(未填题干)")[:40] }}</td>
+          <td class="muted">{{ p.knowledge_points|join("、") }}</td>
+          <td class="num">{{ p.review_units|length }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">还没有错题。</p>
+  {% endif %}
+</section>
+{% endblock %}

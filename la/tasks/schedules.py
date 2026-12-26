@@ -24,6 +24,10 @@ KIND_EVERY = "every"
 KINDS = (KIND_AFTER, KIND_AT, KIND_EVERY)
 
 MIN_EVERY_SECONDS = 300
+#: 显式写给「全家」的收件人值。库里仍存 NULL（历史数据与查询都按 NULL 表示全家）；
+#: 成员会话里 **不传** 收件人 = 提醒当前成员，只有显式 0 才是全家 —— 否则聊天里
+#: 一句「提醒我」就会被当成广播（D218）。
+TARGET_ALL_MEMBERS = 0
 
 
 class ScheduleError(RuntimeError):
@@ -67,7 +71,8 @@ class Schedule:
     #: ⭐ 它就是"提醒是待办的闹钟"这句话在库里的落点(D115):用户说"明天中午更新云朵",
     #:    记的是一条待办,闹钟只是挂在它身上的一次派发 —— 勾掉待办,闹钟跟着关。
     todo_id: str | None = None
-    #: 提醒推给谁:NULL/0 = 全部绑定联系人;数字 = 只推给该成员。
+    #: 提醒推给谁:NULL = 全部绑定联系人;正数 = 只推给该成员。
+    #: 注意 create() 的入参 0 是「显式全家」,落库后会归一为 NULL。
     target_member_id: int | None = None
 
     @classmethod
@@ -241,7 +246,10 @@ class ScheduleStore:
 
         stamp = _now()
         schedule_id = "s-" + uuid.uuid4().hex[:10]
-        target = int(target_member_id) if target_member_id is not None else None
+        # ⚠️ 不传收件人 ≠ 全家：成员会话里默认只提醒当前成员（D218）。
+        #    显式 TARGET_ALL_MEMBERS(0) 才是全家；CLI/后台(member_id=None)仍按旧行为为全家。
+        chosen = getattr(self, "member_id", None) if target_member_id is None else target_member_id
+        target = int(chosen) if chosen else None
         self.conn.execute(
             "INSERT INTO schedules(id, kind, at, every_seconds, prompt, enabled, created_at,"
             " updated_at, todo_id, target_member_id) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",

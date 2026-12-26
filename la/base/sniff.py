@@ -93,13 +93,20 @@ def looks_like_text(data: bytes, *, sample: int = 4096) -> bool:
         return True
     if b"\x00" in chunk:
         return False
+    # ⚠️ 抽样是按**字节**切的,末尾很可能正好切在一个多字节字符中间(中文 3 字节、
+    #    gbk 2 字节)—— 那样 utf-8 解码必挂,一份 150KB 的中文笔记会被判成"二进制文件"
+    #    (2026-12-03 实测)。所以解码失败时把末尾 1~3 字节逐次削掉再试。
     text = None
     for encoding in ("utf-8", "gbk"):
-        try:
-            text = chunk.decode(encoding)
+        for trim in range(0, 4):
+            tail = chunk[: len(chunk) - trim] if trim else chunk
+            try:
+                text = tail.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is not None:
             break
-        except UnicodeDecodeError:
-            continue
     if text is None:
         return False
     return all(char.isprintable() or char in "\r\n\t" for char in text)
